@@ -9,3 +9,9 @@ viegym:
     exercise:
       enabled: true
       path: ${VIEGYM_DATASET_EXERCISE_PATH:../datasets/exports/viegym_exercises_v1.json}
+
+# Higher limits for local QA; production keeps the conservative defaults.
+ai:
+  generation:
+    daily-recommendations-per-day: ${AI_DAILY_RECOMMENDATIONS_PER_DAY:50}
+    plans-per-day: ${AI_PLAN_GENERATIONS_PER_DAY:50}

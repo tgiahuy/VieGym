@@ -1117,9 +1117,8 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                                         PlannedExercisePreview(
                                                           name: replaced.name,
                                                           setsReps: ex.setsReps,
-                                                          primaryMuscle:
-                                                              replaced
-                                                                  .primaryMuscle,
+                                                          primaryMuscle: replaced
+                                                              .primaryMuscle,
                                                         );
                                                   });
                                                 }
@@ -1264,8 +1263,8 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                     .join(' • ');
                                 final newTargetMuscles =
                                     calculatedMuscles.isNotEmpty
-                                        ? calculatedMuscles
-                                        : item.targetMuscles;
+                                    ? calculatedMuscles
+                                    : item.targetMuscles;
 
                                 scheduleNotifier.updateScheduleExercises(
                                   scheduleId: item.id,
@@ -1594,19 +1593,18 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                             onPressed: () {
                                               final inferredMuscle =
                                                   selectedMuscle != 'Tất cả'
-                                                      ? selectedMuscle
-                                                      : (MuscleGroup.fromString(
-                                                            searchQuery,
-                                                          )?.nameVi ??
-                                                          'Toàn thân');
+                                                  ? selectedMuscle
+                                                  : (MuscleGroup.fromString(
+                                                          searchQuery,
+                                                        )?.nameVi ??
+                                                        'Toàn thân');
                                               Navigator.pop(
                                                 modalContext,
                                                 ExerciseDefinition(
                                                   id: 'custom_${DateTime.now().millisecondsSinceEpoch}',
                                                   name: searchQuery,
                                                   nameVi: searchQuery,
-                                                  primaryMuscle:
-                                                      inferredMuscle,
+                                                  primaryMuscle: inferredMuscle,
                                                   primaryMuscleKey: 'other',
                                                   equipment:
                                                       EquipmentType.bodyweight,
@@ -1849,10 +1847,31 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
         .where((s) => s.date == targetDate)
         .firstOrNull;
 
+    AppliedWorkoutSchedule? cancelledTemplate;
+    if (existingSchedule == null && ref.read(authProvider).isAuthenticated) {
+      try {
+        final target = DateTime.parse(targetDate);
+        final cancelled = await ref
+            .read(workoutSchedulePlanningRepositoryProvider)
+            .loadCancelledSchedulesForDate(target);
+        final withExercises =
+            cancelled.where((item) => item.plannedExercises.isNotEmpty).toList()
+              ..sort((a, b) => a.id.compareTo(b.id));
+        cancelledTemplate = withExercises.lastOrNull;
+      } catch (_) {
+        // The user can still pick exercises manually when an archived plan
+        // cannot be loaded.
+      }
+    }
+
+    final templateExercises =
+        existingSchedule?.plannedExercises ??
+        cancelledTemplate?.plannedExercises ??
+        const <PlannedExercisePreview>[];
+
     final List<_ManualLogExercise> loggedExercises = [];
-    if (existingSchedule != null &&
-        existingSchedule.plannedExercises.isNotEmpty) {
-      for (final p in existingSchedule.plannedExercises) {
+    if (templateExercises.isNotEmpty) {
+      for (final p in templateExercises) {
         var pSets = 3;
         var pReps = 10;
         final parts = p.setsReps.split(RegExp(r'[xX*]'));
@@ -1860,10 +1879,9 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
           pSets = int.tryParse(parts[0].trim()) ?? 3;
         }
         if (parts.length > 1) {
-          final repDigits = parts[1].split(RegExp(r'[^0-9]')).firstWhere(
-                (s) => s.isNotEmpty,
-                orElse: () => '10',
-              );
+          final repDigits = parts[1]
+              .split(RegExp(r'[^0-9]'))
+              .firstWhere((s) => s.isNotEmpty, orElse: () => '10');
           pReps = int.tryParse(repDigits) ?? 10;
         }
 
@@ -1891,6 +1909,7 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
             exercise: def,
             sets: pSets > 0 ? pSets : 3,
             reps: pReps > 0 ? pReps : 10,
+            serverExerciseId: p.serverExerciseId,
           ),
         );
       }
@@ -1898,8 +1917,10 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
 
     final initialName =
         existingSchedule != null && existingSchedule.title.isNotEmpty
-            ? existingSchedule.title
-            : 'Buổi tập tự do';
+        ? existingSchedule.title
+        : cancelledTemplate != null && cancelledTemplate.title.isNotEmpty
+        ? cancelledTemplate.title
+        : 'Buổi tập tự do';
     final nameController = TextEditingController(text: initialName);
 
     final selectedMuscles = <String>{
@@ -1918,7 +1939,9 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
         ? (setsCount * 3).clamp(20, 180)
         : 45;
     const volumeKg = 2000.0;
+    var isSaving = false;
 
+    if (!context.mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1945,11 +1968,7 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                 setModalState(() {
                   if (!loggedExercises.any((e) => e.exercise.id == picked.id)) {
                     loggedExercises.add(
-                      _ManualLogExercise(
-                        exercise: picked,
-                        sets: 3,
-                        reps: 10,
-                      ),
+                      _ManualLogExercise(exercise: picked, sets: 3, reps: 10),
                     );
                     syncStats();
                   }
@@ -2038,97 +2057,522 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             // Workout Name
-                      const Text(
-                        'TÊN BUỔI TẬP',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.textTertiary,
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: nameController,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                        ),
-                        decoration: InputDecoration(
-                          hintText: 'Nhập tên buổi tập...',
-                          filled: true,
-                          fillColor: AppColors.surfaceElevated,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 12,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: const BorderSide(
-                              color: AppColors.borderDefault,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-
-                      // Exercises section
-                      Text(
-                        'CÁC BÀI TẬP ĐÃ TẬP (${loggedExercises.length})',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.textTertiary,
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-
-                      if (loggedExercises.isEmpty)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(18),
-                          decoration: BoxDecoration(
-                            color: AppColors.surfaceElevated,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: AppColors.borderDefault,
-                            ),
-                          ),
-                          child: Column(
-                            children: [
-                              const Icon(
-                                Icons.fitness_center_rounded,
-                                size: 28,
+                            const Text(
+                              'TÊN BUỔI TẬP',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
                                 color: AppColors.textTertiary,
+                                letterSpacing: 0.8,
                               ),
-                              const SizedBox(height: 8),
-                              const Text(
-                                'Chưa có bài tập nào được chọn',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppColors.textSecondary,
+                            ),
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: nameController,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'Nhập tên buổi tập...',
+                                filled: true,
+                                fillColor: AppColors.surfaceElevated,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 12,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                  borderSide: const BorderSide(
+                                    color: AppColors.borderDefault,
+                                  ),
                                 ),
                               ),
-                              const SizedBox(height: 4),
-                              const Text(
-                                'Chọn các bài tập có sẵn trong app để ghi lại chi tiết số set, số rep',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: AppColors.textTertiary,
-                                ),
+                            ),
+                            const SizedBox(height: 18),
+
+                            // Exercises section
+                            Text(
+                              'CÁC BÀI TẬP ĐÃ TẬP (${loggedExercises.length})',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.textTertiary,
+                                letterSpacing: 0.8,
                               ),
-                              const SizedBox(height: 14),
+                            ),
+                            const SizedBox(height: 8),
+
+                            if (loggedExercises.isEmpty)
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(18),
+                                decoration: BoxDecoration(
+                                  color: AppColors.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: AppColors.borderDefault,
+                                  ),
+                                ),
+                                child: Column(
+                                  children: [
+                                    const Icon(
+                                      Icons.fitness_center_rounded,
+                                      size: 28,
+                                      color: AppColors.textTertiary,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                      'Chưa có bài tập nào được chọn',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    const Text(
+                                      'Chọn các bài tập có sẵn trong app để ghi lại chi tiết số set, số rep',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: AppColors.textTertiary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 14),
+                                    Center(
+                                      child: OutlinedButton.icon(
+                                        onPressed: openQuickPicker,
+                                        icon: const Icon(
+                                          Icons.add_rounded,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Thêm bài tập'),
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: AppColors.cyan,
+                                          side: const BorderSide(
+                                            color: AppColors.cyan,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 20,
+                                            vertical: 10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else ...[
+                              ListView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: loggedExercises.length,
+                                itemBuilder: (context, exIndex) {
+                                  final exItem = loggedExercises[exIndex];
+                                  return Container(
+                                    margin: const EdgeInsets.only(bottom: 10),
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.surfaceElevated,
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: AppColors.borderDefault,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Container(
+                                              width: 22,
+                                              height: 22,
+                                              decoration: BoxDecoration(
+                                                color: AppColors.surfaceStrong,
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                              ),
+                                              alignment: Alignment.center,
+                                              child: Text(
+                                                '${exIndex + 1}',
+                                                style: const TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w800,
+                                                  color:
+                                                      AppColors.textSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            ExerciseThumbnail(
+                                              exerciseId: exItem.exercise.id,
+                                              name: exItem.exercise.name,
+                                              imageUrl:
+                                                  exItem.exercise.thumbnailUrl,
+                                              size: 38,
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    exItem
+                                                            .exercise
+                                                            .nameVi
+                                                            .isNotEmpty
+                                                        ? exItem.exercise.nameVi
+                                                        : exItem.exercise.name,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 13.5,
+                                                      fontWeight:
+                                                          FontWeight.w800,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  Row(
+                                                    children: [
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 6,
+                                                              vertical: 1.5,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: AppColors.cyan
+                                                              .withValues(
+                                                                alpha: 0.15,
+                                                              ),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                4,
+                                                              ),
+                                                        ),
+                                                        child: Text(
+                                                          exItem
+                                                              .exercise
+                                                              .primaryMuscle,
+                                                          style:
+                                                              const TextStyle(
+                                                                fontSize: 10,
+                                                                color: AppColors
+                                                                    .cyan,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                              ),
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 6),
+                                                      Expanded(
+                                                        child: Text(
+                                                          exItem.exercise.name,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style: const TextStyle(
+                                                            fontSize: 10.5,
+                                                            color: AppColors
+                                                                .textTertiary,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            IconButton(
+                                              constraints:
+                                                  const BoxConstraints(),
+                                              padding: const EdgeInsets.all(4),
+                                              icon: const Icon(
+                                                Icons.close_rounded,
+                                                size: 18,
+                                                color: AppColors.error,
+                                              ),
+                                              onPressed: () {
+                                                setModalState(() {
+                                                  loggedExercises.removeAt(
+                                                    exIndex,
+                                                  );
+                                                  syncStats();
+                                                });
+                                              },
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 10),
+
+                                        // Stepper Row: Số sets & Số reps
+                                        Row(
+                                          children: [
+                                            // SỐ SETS
+                                            Expanded(
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 6,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      AppColors.surfaceStrong,
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                  border: Border.all(
+                                                    color:
+                                                        AppColors.borderDefault,
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisAlignment:
+                                                      MainAxisAlignment
+                                                          .spaceBetween,
+                                                  children: [
+                                                    InkWell(
+                                                      onTap: () {
+                                                        if (exItem.sets > 1) {
+                                                          setModalState(() {
+                                                            exItem.sets--;
+                                                            syncStats();
+                                                          });
+                                                        }
+                                                      },
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            6,
+                                                          ),
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets.all(
+                                                              4,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: AppColors
+                                                              .surfaceElevated,
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                6,
+                                                              ),
+                                                        ),
+                                                        child: const Icon(
+                                                          Icons.remove,
+                                                          size: 14,
+                                                          color: AppColors
+                                                              .textSecondary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    Column(
+                                                      children: [
+                                                        Text(
+                                                          '${exItem.sets} Sets',
+                                                          style:
+                                                              const TextStyle(
+                                                                fontSize: 13,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w900,
+                                                                color: Colors
+                                                                    .white,
+                                                              ),
+                                                        ),
+                                                        const Text(
+                                                          'Số hiệp',
+                                                          style: TextStyle(
+                                                            fontSize: 9.5,
+                                                            color: AppColors
+                                                                .textTertiary,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    InkWell(
+                                                      onTap: () {
+                                                        if (exItem.sets < 30) {
+                                                          setModalState(() {
+                                                            exItem.sets++;
+                                                            syncStats();
+                                                          });
+                                                        }
+                                                      },
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            6,
+                                                          ),
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets.all(
+                                                              4,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: AppColors.cyan
+                                                              .withValues(
+                                                                alpha: 0.2,
+                                                              ),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                6,
+                                                              ),
+                                                        ),
+                                                        child: const Icon(
+                                                          Icons.add,
+                                                          size: 14,
+                                                          color: AppColors.cyan,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+
+                                            // SỐ REPS
+                                            Expanded(
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 6,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      AppColors.surfaceStrong,
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                  border: Border.all(
+                                                    color:
+                                                        AppColors.borderDefault,
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisAlignment:
+                                                      MainAxisAlignment
+                                                          .spaceBetween,
+                                                  children: [
+                                                    InkWell(
+                                                      onTap: () {
+                                                        if (exItem.reps > 1) {
+                                                          setModalState(() {
+                                                            exItem.reps--;
+                                                            syncStats();
+                                                          });
+                                                        }
+                                                      },
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            6,
+                                                          ),
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets.all(
+                                                              4,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: AppColors
+                                                              .surfaceElevated,
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                6,
+                                                              ),
+                                                        ),
+                                                        child: const Icon(
+                                                          Icons.remove,
+                                                          size: 14,
+                                                          color: AppColors
+                                                              .textSecondary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    Column(
+                                                      children: [
+                                                        Text(
+                                                          '${exItem.reps} Reps',
+                                                          style:
+                                                              const TextStyle(
+                                                                fontSize: 13,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w900,
+                                                                color: Colors
+                                                                    .white,
+                                                              ),
+                                                        ),
+                                                        const Text(
+                                                          'Số lần/hiệp',
+                                                          style: TextStyle(
+                                                            fontSize: 9.5,
+                                                            color: AppColors
+                                                                .textTertiary,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    InkWell(
+                                                      onTap: () {
+                                                        if (exItem.reps < 100) {
+                                                          setModalState(() {
+                                                            exItem.reps++;
+                                                            syncStats();
+                                                          });
+                                                        }
+                                                      },
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            6,
+                                                          ),
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets.all(
+                                                              4,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: AppColors.cyan
+                                                              .withValues(
+                                                                alpha: 0.2,
+                                                              ),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                6,
+                                                              ),
+                                                        ),
+                                                        child: const Icon(
+                                                          Icons.add,
+                                                          size: 14,
+                                                          color: AppColors.cyan,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                              ),
                               Center(
                                 child: OutlinedButton.icon(
                                   onPressed: openQuickPicker,
-                                  icon: const Icon(
-                                    Icons.add_rounded,
-                                    size: 16,
-                                  ),
+                                  icon: const Icon(Icons.add_rounded, size: 16),
                                   label: const Text('Thêm bài tập'),
                                   style: OutlinedButton.styleFrom(
                                     foregroundColor: AppColors.cyan,
@@ -2136,8 +2580,7 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                       color: AppColors.cyan,
                                     ),
                                     shape: RoundedRectangleBorder(
-                                      borderRadius:
-                                          BorderRadius.circular(10),
+                                      borderRadius: BorderRadius.circular(10),
                                     ),
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 20,
@@ -2147,463 +2590,207 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                 ),
                               ),
                             ],
-                          ),
-                        )
-                      else ...[
-                        ListView.builder(
-                          shrinkWrap: true,
-                          physics: const NeverScrollableScrollPhysics(),
-                          itemCount: loggedExercises.length,
-                          itemBuilder: (context, exIndex) {
-                            final exItem = loggedExercises[exIndex];
-                            return Container(
-                              margin: const EdgeInsets.only(bottom: 10),
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: AppColors.surfaceElevated,
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(
-                                  color: AppColors.borderDefault,
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Container(
-                                        width: 22,
-                                        height: 22,
-                                        decoration: BoxDecoration(
-                                          color: AppColors.surfaceStrong,
-                                          borderRadius:
-                                              BorderRadius.circular(6),
-                                        ),
-                                        alignment: Alignment.center,
-                                        child: Text(
-                                          '${exIndex + 1}',
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w800,
-                                            color: AppColors.textSecondary,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      ExerciseThumbnail(
-                                        exerciseId: exItem.exercise.id,
-                                        name: exItem.exercise.name,
-                                        imageUrl: exItem.exercise.thumbnailUrl,
-                                        size: 38,
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              exItem.exercise.nameVi.isNotEmpty
-                                                  ? exItem.exercise.nameVi
-                                                  : exItem.exercise.name,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 13.5,
-                                                fontWeight: FontWeight.w800,
-                                                color: Colors.white,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 2),
-                                            Row(
-                                              children: [
-                                                Container(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                    horizontal: 6,
-                                                    vertical: 1.5,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color: AppColors.cyan
-                                                        .withValues(
-                                                      alpha: 0.15,
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(4),
-                                                  ),
-                                                  child: Text(
-                                                    exItem.exercise.primaryMuscle,
-                                                    style: const TextStyle(
-                                                      fontSize: 10,
-                                                      color: AppColors.cyan,
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 6),
-                                                Expanded(
-                                                  child: Text(
-                                                    exItem.exercise.name,
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: const TextStyle(
-                                                      fontSize: 10.5,
-                                                      color: AppColors
-                                                          .textTertiary,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      IconButton(
-                                        constraints: const BoxConstraints(),
-                                        padding: const EdgeInsets.all(4),
-                                        icon: const Icon(
-                                          Icons.close_rounded,
-                                          size: 18,
-                                          color: AppColors.error,
-                                        ),
-                                        onPressed: () {
-                                          setModalState(() {
-                                            loggedExercises.removeAt(exIndex);
-                                            syncStats();
-                                          });
-                                        },
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 10),
-
-                                  // Stepper Row: Số sets & Số reps
-                                  Row(
-                                    children: [
-                                      // SỐ SETS
-                                      Expanded(
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 6,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: AppColors.surfaceStrong,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            border: Border.all(
-                                              color: AppColors.borderDefault,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              InkWell(
-                                                onTap: () {
-                                                  if (exItem.sets > 1) {
-                                                    setModalState(() {
-                                                      exItem.sets--;
-                                                      syncStats();
-                                                    });
-                                                  }
-                                                },
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(4),
-                                                  decoration: BoxDecoration(
-                                                    color: AppColors
-                                                        .surfaceElevated,
-                                                    borderRadius:
-                                                        BorderRadius.circular(6),
-                                                  ),
-                                                  child: const Icon(
-                                                    Icons.remove,
-                                                    size: 14,
-                                                    color: AppColors
-                                                        .textSecondary,
-                                                  ),
-                                                ),
-                                              ),
-                                              Column(
-                                                children: [
-                                                  Text(
-                                                    '${exItem.sets} Sets',
-                                                    style: const TextStyle(
-                                                      fontSize: 13,
-                                                      fontWeight:
-                                                          FontWeight.w900,
-                                                      color: Colors.white,
-                                                    ),
-                                                  ),
-                                                  const Text(
-                                                    'Số hiệp',
-                                                    style: TextStyle(
-                                                      fontSize: 9.5,
-                                                      color: AppColors
-                                                          .textTertiary,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                              InkWell(
-                                                onTap: () {
-                                                  if (exItem.sets < 30) {
-                                                    setModalState(() {
-                                                      exItem.sets++;
-                                                      syncStats();
-                                                    });
-                                                  }
-                                                },
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(4),
-                                                  decoration: BoxDecoration(
-                                                    color: AppColors.cyan
-                                                        .withValues(
-                                                      alpha: 0.2,
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(6),
-                                                  ),
-                                                  child: const Icon(
-                                                    Icons.add,
-                                                    size: 14,
-                                                    color: AppColors.cyan,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-
-                                      // SỐ REPS
-                                      Expanded(
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 6,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: AppColors.surfaceStrong,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            border: Border.all(
-                                              color: AppColors.borderDefault,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              InkWell(
-                                                onTap: () {
-                                                  if (exItem.reps > 1) {
-                                                    setModalState(() {
-                                                      exItem.reps--;
-                                                      syncStats();
-                                                    });
-                                                  }
-                                                },
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(4),
-                                                  decoration: BoxDecoration(
-                                                    color: AppColors
-                                                        .surfaceElevated,
-                                                    borderRadius:
-                                                        BorderRadius.circular(6),
-                                                  ),
-                                                  child: const Icon(
-                                                    Icons.remove,
-                                                    size: 14,
-                                                    color: AppColors
-                                                        .textSecondary,
-                                                  ),
-                                                ),
-                                              ),
-                                              Column(
-                                                children: [
-                                                  Text(
-                                                    '${exItem.reps} Reps',
-                                                    style: const TextStyle(
-                                                      fontSize: 13,
-                                                      fontWeight:
-                                                          FontWeight.w900,
-                                                      color: Colors.white,
-                                                    ),
-                                                  ),
-                                                  const Text(
-                                                    'Số lần/hiệp',
-                                                    style: TextStyle(
-                                                      fontSize: 9.5,
-                                                      color: AppColors
-                                                          .textTertiary,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                              InkWell(
-                                                onTap: () {
-                                                  if (exItem.reps < 100) {
-                                                    setModalState(() {
-                                                      exItem.reps++;
-                                                      syncStats();
-                                                    });
-                                                  }
-                                                },
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(4),
-                                                  decoration: BoxDecoration(
-                                                    color: AppColors.cyan
-                                                        .withValues(
-                                                      alpha: 0.2,
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(6),
-                                                  ),
-                                                  child: const Icon(
-                                                    Icons.add,
-                                                    size: 14,
-                                                    color: AppColors.cyan,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
+                          ],
                         ),
-                        Center(
-                          child: OutlinedButton.icon(
-                            onPressed: openQuickPicker,
-                            icon: const Icon(Icons.add_rounded, size: 16),
-                            label: const Text('Thêm bài tập'),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.cyan,
-                              side: const BorderSide(color: AppColors.cyan),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 20,
-                                vertical: 10,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
 
-              // Submit button
-                      SizedBox(
-                        width: double.infinity,
-                        height: 48,
-                        child: FilledButton.icon(
-                          onPressed: () {
-                            final title = nameController.text.trim().isEmpty
-                                ? 'Buổi tập tự do'
-                                : nameController.text.trim();
+                    // Submit button
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: FilledButton.icon(
+                        onPressed: isSaving
+                            ? null
+                            : () async {
+                                final title = nameController.text.trim().isEmpty
+                                    ? 'Buổi tập tự do'
+                                    : nameController.text.trim();
 
-                            final historyExercises = loggedExercises.map((e) {
-                              return HistoryExerciseLog(
-                                exerciseId: e.exercise.id,
-                                exerciseName: e.exercise.nameVi.isNotEmpty
-                                    ? e.exercise.nameVi
-                                    : e.exercise.name,
-                                primaryMuscle: e.exercise.primaryMuscle,
-                                secondaryMuscles: e.exercise.secondaryMuscles,
-                                sets: List.generate(
-                                  e.sets,
-                                  (idx) => HistorySetLog(
-                                    setNumber: idx + 1,
-                                    weightKg: 25.0,
-                                    reps: e.reps,
+                                final historyExercises = loggedExercises.map((
+                                  e,
+                                ) {
+                                  return HistoryExerciseLog(
+                                    exerciseId: e.exercise.id,
+                                    exerciseName: e.exercise.nameVi.isNotEmpty
+                                        ? e.exercise.nameVi
+                                        : e.exercise.name,
+                                    primaryMuscle: e.exercise.primaryMuscle,
+                                    secondaryMuscles:
+                                        e.exercise.secondaryMuscles,
+                                    sets: List.generate(
+                                      e.sets,
+                                      (idx) => HistorySetLog(
+                                        setNumber: idx + 1,
+                                        weightKg: 25.0,
+                                        reps: e.reps,
+                                      ),
+                                    ),
+                                  );
+                                }).toList();
+
+                                final calculatedVolume =
+                                    loggedExercises.isNotEmpty
+                                    ? loggedExercises.fold(
+                                        0.0,
+                                        (sum, e) =>
+                                            sum + (e.sets * e.reps * 25.0),
+                                      )
+                                    : volumeKg;
+
+                                if (loggedExercises.isEmpty) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Hãy thêm ít nhất một bài tập trước khi lưu.',
+                                      ),
+                                    ),
+                                  );
+                                  return;
+                                }
+
+                                setModalState(() => isSaving = true);
+                                final sessionExercises = <SessionExercise>[];
+                                final sessionLogs = <String, List<SetLog>>{};
+                                for (
+                                  var index = 0;
+                                  index < loggedExercises.length;
+                                  index++
+                                ) {
+                                  final item = loggedExercises[index];
+                                  final sessionExerciseId =
+                                      'manual_log_${index}_${item.exercise.id}';
+                                  sessionExercises.add(
+                                    SessionExercise(
+                                      exerciseId: sessionExerciseId,
+                                      name: item.exercise.name,
+                                      primaryMuscle:
+                                          item.exercise.primaryMuscle,
+                                      equipment: item.exercise.equipment,
+                                      targetSets: item.sets,
+                                      targetReps: item.reps,
+                                      weightKg: 25,
+                                      serverExerciseId:
+                                          item.serverExerciseId ??
+                                          int.tryParse(item.exercise.id),
+                                    ),
+                                  );
+                                  sessionLogs[sessionExerciseId] =
+                                      List.generate(
+                                        item.sets,
+                                        (setIndex) => SetLog(
+                                          number: setIndex + 1,
+                                          weightKg: 25,
+                                          reps: item.reps,
+                                          completed: true,
+                                        ),
+                                      );
+                                }
+
+                                String? syncedScheduleId;
+                                try {
+                                  syncedScheduleId = await ref
+                                      .read(workoutScheduleProvider.notifier)
+                                      .persistCompletedSession(
+                                        WorkoutSessionState(
+                                          id:
+                                              existingSchedule?.id ??
+                                              'manual_log_$targetDate',
+                                          title: title,
+                                          exercises: sessionExercises,
+                                          logs: sessionLogs,
+                                        ),
+                                        durationSeconds: duration * 60,
+                                        workoutDate: targetDate,
+                                      );
+                                  if (ref.read(authProvider).isAuthenticated &&
+                                      syncedScheduleId == null) {
+                                    throw const WorkoutPlanningException(
+                                      'Máy chủ chưa ghi nhận được buổi tập.',
+                                    );
+                                  }
+                                } catch (error) {
+                                  if (modalContext.mounted) {
+                                    setModalState(() => isSaving = false);
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          error is WorkoutPlanningException
+                                              ? error.message
+                                              : 'Không thể lưu buổi tập. Vui lòng thử lại.',
+                                        ),
+                                        backgroundColor: AppColors.error,
+                                      ),
+                                    );
+                                  }
+                                  return;
+                                }
+
+                                ref
+                                    .read(workoutScheduleProvider.notifier)
+                                    .recordWorkoutCompletion(
+                                      workoutName: title,
+                                      durationMinutes: duration,
+                                      totalVolumeKg: calculatedVolume,
+                                      completedSets: setsCount,
+                                      prCount: 0,
+                                      date: targetDate,
+                                      targetMuscles: selectedMuscles.toList(),
+                                      exercises: historyExercises,
+                                      scheduleId: syncedScheduleId,
+                                    );
+                                if (syncedScheduleId != null) {
+                                  await ref
+                                      .read(workoutScheduleProvider.notifier)
+                                      .syncWorkoutLogsFromServer();
+                                }
+                                if (!modalContext.mounted) return;
+                                HapticFeedback.heavyImpact();
+                                Navigator.pop(modalContext);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      'Đã ghi nhận buổi tập "$title" vào ngày $displayDate!',
+                                    ),
+                                    behavior: SnackBarBehavior.floating,
+                                    backgroundColor: AppColors.success,
                                   ),
-                                ),
-                              );
-                            }).toList();
-
-                            final calculatedVolume = loggedExercises.isNotEmpty
-                                ? loggedExercises.fold(
-                                    0.0,
-                                    (sum, e) =>
-                                        sum + (e.sets * e.reps * 25.0),
-                                  )
-                                : volumeKg;
-
-                            ref
-                                .read(workoutScheduleProvider.notifier)
-                                .recordWorkoutCompletion(
-                                  workoutName: title,
-                                  durationMinutes: duration,
-                                  totalVolumeKg: calculatedVolume,
-                                  completedSets: setsCount,
-                                  prCount: 0,
-                                  date: targetDate,
-                                  targetMuscles: selectedMuscles.toList(),
-                                  exercises: historyExercises,
                                 );
-                            HapticFeedback.heavyImpact();
-                            Navigator.pop(modalContext);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Đã ghi nhận buổi tập "$title" vào ngày $displayDate!',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                backgroundColor: AppColors.success,
-                              ),
-                            );
-                          },
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.cyan,
-                            foregroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
+                              },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.cyan,
+                          foregroundColor: Colors.black,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
                           ),
-                          icon: const Icon(Icons.check_circle_rounded),
-                          label: const Text(
-                            'Lưu vào nhật ký',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w900,
-                            ),
+                        ),
+                        icon: isSaving
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.check_circle_rounded),
+                        label: Text(
+                          isSaving ? 'Đang lưu...' : 'Lưu vào nhật ký',
+                          style: const TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w900,
                           ),
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              );
-            },
-          );
-        },
-      );
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   @override
@@ -2741,11 +2928,18 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                       final dateStr = _formatDate(date);
                       final isSelected = dateStr == scheduleState.selectedDate;
                       final isDateToday = dateStr == todayStr;
-                      final isDateCompleted = scheduleState.history.any((h) => h.date == dateStr) ||
-                          scheduleState.schedules.any((s) => s.date == dateStr && s.status == ScheduleStatus.completed) ||
+                      final isDateCompleted =
+                          scheduleState.history.any((h) => h.date == dateStr) ||
+                          scheduleState.schedules.any(
+                            (s) =>
+                                s.date == dateStr &&
+                                s.status == ScheduleStatus.completed,
+                          ) ||
                           (isDateToday && isTodayCompleted);
                       final hasSchedule = scheduleState.schedules.any(
-                        (s) => s.date == dateStr && s.status != ScheduleStatus.rest,
+                        (s) =>
+                            s.date == dateStr &&
+                            s.status != ScheduleStatus.rest,
                       );
 
                       return Expanded(
@@ -2763,19 +2957,27 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                               decoration: BoxDecoration(
                                 color: isSelected
                                     ? (isDateCompleted
-                                          ? AppColors.success.withValues(alpha: 0.18)
+                                          ? AppColors.success.withValues(
+                                              alpha: 0.18,
+                                            )
                                           : AppColors.primarySoft)
                                     : (isDateCompleted
-                                          ? AppColors.success.withValues(alpha: 0.08)
+                                          ? AppColors.success.withValues(
+                                              alpha: 0.08,
+                                            )
                                           : AppColors.surfaceInput),
                                 borderRadius: BorderRadius.circular(14),
                                 border: Border.all(
                                   color: isSelected
                                       ? (isDateCompleted
-                                            ? AppColors.success.withValues(alpha: 0.7)
+                                            ? AppColors.success.withValues(
+                                                alpha: 0.7,
+                                              )
                                             : AppColors.primaryBorder)
                                       : (isDateCompleted
-                                            ? AppColors.success.withValues(alpha: 0.35)
+                                            ? AppColors.success.withValues(
+                                                alpha: 0.35,
+                                              )
                                             : colors.outlineVariant.withValues(
                                                 alpha: 0.35,
                                               )),
@@ -2851,183 +3053,184 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                 _buildTodayCompletedSummaryCard(context, scheduleState, colors)
               else
                 Container(
-                padding: const EdgeInsets.all(22),
-                decoration: BoxDecoration(
-                  color: colors.surfaceContainer,
-                  borderRadius: BorderRadius.circular(22),
-                  border: Border.all(
-                    color: colors.outlineVariant.withValues(alpha: 0.4),
-                    width: 1,
+                  padding: const EdgeInsets.all(22),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceContainer,
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(
+                      color: colors.outlineVariant.withValues(alpha: 0.4),
+                      width: 1,
+                    ),
                   ),
-                ),
-                child: Column(
-                  children: [
-                    Container(
-                      width: 52,
-                      height: 52,
-                      decoration: BoxDecoration(
-                        color: AppColors.surfaceElevated,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: colors.outlineVariant.withValues(alpha: 0.3),
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 52,
+                        height: 52,
+                        decoration: BoxDecoration(
+                          color: AppColors.surfaceElevated,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: colors.outlineVariant.withValues(alpha: 0.3),
+                          ),
+                        ),
+                        child: Icon(
+                          isPastDay
+                              ? Icons.history_toggle_off_rounded
+                              : Icons.fitness_center_rounded,
+                          size: 26,
+                          color: isPastDay ? AppColors.cyan : colors.primary,
                         ),
                       ),
-                      child: Icon(
+                      const SizedBox(height: 14),
+                      const Text(
+                        'Chưa có lịch tập ngày này',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
                         isPastDay
-                            ? Icons.history_toggle_off_rounded
-                            : Icons.fitness_center_rounded,
-                        size: 26,
-                        color: isPastDay ? AppColors.cyan : colors.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    const Text(
-                      'Chưa có lịch tập ngày này',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: -0.3,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      isPastDay
-                          ? 'Ngày này đã qua. Bạn không thể tạo lịch tập mới cho ngày trong quá khứ, nhưng có thể ghi lại kết quả buổi tập bạn đã hoàn thành.'
-                          : 'Bạn có thể tự thiết kế buổi tập hoặc để VieGym AI lên giáo án cá nhân hóa.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.4,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-
-                    if (isPastDay) ...[
-                      // Past Day Action: ONLY manual workout recording
-                      SizedBox(
-                        width: double.infinity,
-                        height: 48,
-                        child: FilledButton.icon(
-                          onPressed: () {
-                            HapticFeedback.selectionClick();
-                            _showManualLogSheet(
-                              context,
-                              scheduleState.selectedDate,
-                            );
-                          },
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.cyan,
-                            foregroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            elevation: 0,
-                          ),
-                          icon: const Icon(Icons.edit_note_rounded, size: 20),
-                          label: const Text(
-                            'Ghi lại lịch đã tập bằng tay',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w900,
-                            ),
-                          ),
+                            ? 'Ngày này đã qua. Bạn không thể tạo lịch tập mới cho ngày trong quá khứ, nhưng có thể ghi lại kết quả buổi tập bạn đã hoàn thành.'
+                            : 'Bạn có thể tự thiết kế buổi tập hoặc để VieGym AI lên giáo án cá nhân hóa.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.4,
+                          color: colors.onSurfaceVariant,
                         ),
                       ),
-                    ] else ...[
-                      // Future / Today Actions:
-                      // 1. AI tạo lịch tập Button
-                      SizedBox(
-                        width: double.infinity,
-                        height: 46,
-                        child: FilledButton.icon(
-                          onPressed: () {
-                            HapticFeedback.selectionClick();
-                            ref
-                                .read(workoutScheduleProvider.notifier)
-                                .selectDate(scheduleState.selectedDate);
-                            context.push('/workout/generate');
-                          },
-                          style: FilledButton.styleFrom(
-                            backgroundColor: colors.primary,
-                            foregroundColor: Colors.white,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            elevation: 0,
-                          ),
-                          icon: const Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 18,
-                          ),
-                          label: const Text(
-                            'AI tạo lịch tập',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w900,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 20),
 
-                      // 2. Tự tạo lịch tập Button
-                      SizedBox(
-                        width: double.infinity,
-                        height: 46,
-                        child: OutlinedButton.icon(
-                          onPressed: () {
-                            HapticFeedback.selectionClick();
-                            context.push(
-                              '/workout/builder?date=${scheduleState.selectedDate}',
-                            );
-                          },
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: colors.onSurface,
-                            side: BorderSide(
-                              color: colors.outlineVariant.withValues(
-                                alpha: 0.6,
+                      if (isPastDay) ...[
+                        // Past Day Action: ONLY manual workout recording
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: FilledButton.icon(
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              _showManualLogSheet(
+                                context,
+                                scheduleState.selectedDate,
+                              );
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppColors.cyan,
+                              foregroundColor: Colors.black,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              elevation: 0,
+                            ),
+                            icon: const Icon(Icons.edit_note_rounded, size: 20),
+                            label: const Text(
+                              'Ghi lại lịch đã tập bằng tay',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w900,
                               ),
                             ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
                           ),
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text(
-                            'Tự tạo lịch tập',
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w800,
+                        ),
+                      ] else ...[
+                        // Future / Today Actions:
+                        // 1. AI tạo lịch tập Button
+                        SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: FilledButton.icon(
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              ref
+                                  .read(workoutScheduleProvider.notifier)
+                                  .selectDate(scheduleState.selectedDate);
+                              context.push('/workout/generate');
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: colors.primary,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              elevation: 0,
+                            ),
+                            icon: const Icon(
+                              Icons.auto_awesome_rounded,
+                              size: 18,
+                            ),
+                            label: const Text(
+                              'AI tạo lịch tập',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w900,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 46,
-                        child: TextButton.icon(
-                          onPressed: () => context.push(
-                            '/workout/schedule/create?date=${scheduleState.selectedDate}',
-                          ),
-                          icon: const Icon(Icons.menu_book_rounded, size: 18),
-                          label: const Text(
-                            'Áp dụng giáo án có sẵn',
-                            style: TextStyle(fontWeight: FontWeight.w800),
+                        const SizedBox(height: 10),
+
+                        // 2. Tự tạo lịch tập Button
+                        SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: OutlinedButton.icon(
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              context.push(
+                                '/workout/builder?date=${scheduleState.selectedDate}',
+                              );
+                            },
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: colors.onSurface,
+                              side: BorderSide(
+                                color: colors.outlineVariant.withValues(
+                                  alpha: 0.6,
+                                ),
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text(
+                              'Tự tạo lịch tập',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
                           ),
                         ),
-                      ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: TextButton.icon(
+                            onPressed: () => context.push(
+                              '/workout/schedule/create?date=${scheduleState.selectedDate}',
+                            ),
+                            icon: const Icon(Icons.menu_book_rounded, size: 18),
+                            label: const Text(
+                              'Áp dụng giáo án có sẵn',
+                              style: TextStyle(fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-              )
+                  ),
+                )
             else
               ...selectedDaySchedules.map((item) {
                 final isSwiped = _swipedScheduleId == item.id;
 
                 final plannedList = item.plannedExercises;
-                final isItemCompleted = isPastDay ||
+                final isItemCompleted =
+                    isPastDay ||
                     item.status == ScheduleStatus.completed ||
                     (isSelectedToday && isTodayCompleted);
 
@@ -3248,7 +3451,8 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
                                     ...item.plannedExercises
                                         .map((e) => e.primaryMuscle)
                                         .where(
-                                          (s) => s != null && s.trim().isNotEmpty,
+                                          (s) =>
+                                              s != null && s.trim().isNotEmpty,
                                         )
                                         .cast<String>(),
                                   }.toList(),
@@ -3610,7 +3814,8 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
         .where((h) => h.date == todayStr)
         .firstOrNull;
     final workoutName = todayHistory?.workoutName ?? 'Buổi tập hôm nay';
-    final targetMuscles = todayHistory != null && todayHistory.targetMuscles.isNotEmpty
+    final targetMuscles =
+        todayHistory != null && todayHistory.targetMuscles.isNotEmpty
         ? todayHistory.targetMuscles.join(' • ')
         : 'Toàn thân';
     final duration = todayHistory?.durationMinutes ?? 45;
@@ -3699,8 +3904,14 @@ class _WorkoutScheduleScreenState extends ConsumerState<WorkoutScheduleScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
                 _buildCompletedStat(Icons.timer_outlined, '$duration phút'),
-                _buildCompletedStat(Icons.fitness_center_rounded, '${volume.toStringAsFixed(0)} kg'),
-                _buildCompletedStat(Icons.format_list_numbered_rounded, '$sets hiệp'),
+                _buildCompletedStat(
+                  Icons.fitness_center_rounded,
+                  '${volume.toStringAsFixed(0)} kg',
+                ),
+                _buildCompletedStat(
+                  Icons.format_list_numbered_rounded,
+                  '$sets hiệp',
+                ),
               ],
             ),
           ),
@@ -3733,9 +3944,11 @@ class _ManualLogExercise {
     required this.exercise,
     this.sets = 3,
     this.reps = 10,
+    this.serverExerciseId,
   });
 
   final ExerciseDefinition exercise;
+  final int? serverExerciseId;
   int sets;
   int reps;
 }

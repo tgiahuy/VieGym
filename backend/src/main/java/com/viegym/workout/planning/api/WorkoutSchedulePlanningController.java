@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -25,11 +26,14 @@ public class WorkoutSchedulePlanningController {
 
     @PostMapping
     public ResponseEntity<ApiResponse<ScheduleProposalResponse>> create(
-            @RequestBody CreateScheduleProposalRequest request, @AuthenticationPrincipal Jwt jwt) {
+            @RequestBody CreateScheduleProposalRequest request,
+            @RequestParam(defaultValue = "false") boolean replaceExisting,
+            @AuthenticationPrincipal Jwt jwt) {
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(
                         ApiResponse.success(
-                                service.createProposal(Long.valueOf(jwt.getSubject()), request)));
+                                service.createProposal(
+                                        Long.valueOf(jwt.getSubject()), request, replaceExisting)));
     }
 
     @GetMapping("/{id}")
@@ -41,8 +45,11 @@ public class WorkoutSchedulePlanningController {
 
     @PostMapping("/{id}/apply")
     public ResponseEntity<ApiResponse<ApplyScheduleProposalResponse>> apply(
-            @PathVariable Long id, @AuthenticationPrincipal Jwt jwt) {
+            @PathVariable Long id,
+            @RequestParam(defaultValue = "false") boolean replaceExisting,
+            @AuthenticationPrincipal Jwt jwt) {
         return ResponseEntity.ok(
-                ApiResponse.success(service.apply(Long.valueOf(jwt.getSubject()), id)));
+                ApiResponse.success(
+                        service.apply(Long.valueOf(jwt.getSubject()), id, replaceExisting)));
     }
 }

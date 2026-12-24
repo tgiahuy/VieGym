@@ -6,6 +6,7 @@ import '../../../../core/theme/app_theme.dart';
 import '../../auth/application/auth_controller.dart';
 import '../application/health_profile_controller.dart';
 import '../data/equipment_catalog.dart';
+import '../data/health_profile_repository.dart';
 
 class EquipmentOnboardingScreen extends ConsumerStatefulWidget {
   const EquipmentOnboardingScreen({super.key});
@@ -50,10 +51,18 @@ class _EquipmentOnboardingScreenState
         ),
       );
       context.go('/home');
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
-      ref.read(equipmentOnboardingCompletedProvider.notifier).complete();
-      context.go('/home');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error is HealthProfileApiException
+                ? error.message
+                : 'Không thể lưu thiết bị. Dữ liệu của bạn vẫn được giữ lại để thử lại.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() => _isSubmitting = false);
@@ -69,12 +78,22 @@ class _EquipmentOnboardingScreenState
           .read(equipmentOnboardingCompletedProvider.notifier)
           .saveAndComplete({});
       await ref.read(healthProfileProvider.notifier).clearDraft(_accountKey);
-    } catch (_) {
-      ref.read(equipmentOnboardingCompletedProvider.notifier).complete();
+      if (mounted) context.go('/home');
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error is HealthProfileApiException
+                ? error.message
+                : 'Không thể hoàn tất thiết lập. Vui lòng thử lại.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() => _isSubmitting = false);
-        context.go('/home');
       }
     }
   }
@@ -116,9 +135,7 @@ class _EquipmentOnboardingScreenState
           'Thiết bị của bạn',
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
         ),
-        actions: const [
-          SizedBox(width: 48),
-        ],
+        actions: const [SizedBox(width: 48)],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 100),
@@ -333,7 +350,9 @@ class _EquipmentOnboardingScreenState
             child: Row(
               children: categoryTabs.map((cat) {
                 final isCatSelected = _selectedCategory == cat;
-                final catAccent = cat == 'Tất cả' ? AppColors.primary : _getCategoryAccent(cat);
+                final catAccent = cat == 'Tất cả'
+                    ? AppColors.primary
+                    : _getCategoryAccent(cat);
                 return Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
@@ -382,76 +401,77 @@ class _EquipmentOnboardingScreenState
                 .where((e) => selectedIds.contains(e.id))
                 .length;
 
-                final catAccent = _getCategoryAccent(cat);
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            final catAccent = _getCategoryAccent(cat);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
                         children: [
-                          Row(
-                            children: [
-                              Container(
-                                width: 4,
-                                height: 14,
-                                decoration: BoxDecoration(
-                                  color: selectedInCat > 0
-                                      ? catAccent
-                                      : AppColors.borderDefault,
-                                  borderRadius: BorderRadius.circular(2),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                cat.toUpperCase(),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: colors.onSurfaceVariant,
-                                  letterSpacing: 0.5,
-                                ),
-                              ),
-                            ],
-                          ),
                           Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
+                            width: 4,
+                            height: 14,
                             decoration: BoxDecoration(
                               color: selectedInCat > 0
-                                  ? catAccent.withValues(alpha: 0.12)
-                                  : colors.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(10),
+                                  ? catAccent
+                                  : AppColors.borderDefault,
+                              borderRadius: BorderRadius.circular(2),
                             ),
-                            child: Text(
-                              '$selectedInCat/${items.length}',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w800,
-                                color: selectedInCat > 0
-                                    ? catAccent
-                                    : colors.onSurfaceVariant,
-                              ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            cat.toUpperCase(),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: colors.onSurfaceVariant,
+                              letterSpacing: 0.5,
                             ),
                           ),
                         ],
                       ),
-                    ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: selectedInCat > 0
+                              ? catAccent.withValues(alpha: 0.12)
+                              : colors.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '$selectedInCat/${items.length}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: selectedInCat > 0
+                                ? catAccent
+                                : colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 ...items.map((item) {
-                      final isSelected = selectedIds.contains(item.id);
-                      return _EquipmentItemCard(
-                        item: item,
-                        isSelected: isSelected,
-                        accentColor: catAccent,
-                        onTap: () => notifier.toggleEquipment(item.id),
-                      );
-                    }),                const SizedBox(height: 8),
+                  final isSelected = selectedIds.contains(item.id);
+                  return _EquipmentItemCard(
+                    item: item,
+                    isSelected: isSelected,
+                    accentColor: catAccent,
+                    onTap: () => notifier.toggleEquipment(item.id),
+                  );
+                }),
+                const SizedBox(height: 8),
               ],
             );
           }),
@@ -520,7 +540,6 @@ class _EquipmentOnboardingScreenState
     );
   }
 }
-
 
 Color _getCategoryAccent(String category) {
   return switch (category) {
@@ -674,10 +693,7 @@ class _EquipmentItemCardState extends State<_EquipmentItemCard> {
             onHighlightChanged: (v) => setState(() => _isPressed = v),
             onTap: widget.onTap,
             child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 12,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               child: Row(
                 children: [
                   AnimatedContainer(
@@ -727,7 +743,9 @@ class _EquipmentItemCardState extends State<_EquipmentItemCard> {
                     width: 22,
                     height: 22,
                     decoration: BoxDecoration(
-                      color: widget.isSelected ? AppColors.primary : Colors.transparent,
+                      color: widget.isSelected
+                          ? AppColors.primary
+                          : Colors.transparent,
                       shape: BoxShape.circle,
                       border: Border.all(
                         color: widget.isSelected

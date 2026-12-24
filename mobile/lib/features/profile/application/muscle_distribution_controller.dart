@@ -108,8 +108,16 @@ class MuscleDistributionController extends Notifier<MuscleDistributionState> {
       for (final exercise in historyItem.exercises) {
         final muscle = _mapExerciseToCoreMuscle(exercise.primaryMuscle);
         if (muscle != null) {
-          muscleVolumes[muscle] =
-              (muscleVolumes[muscle] ?? 0.0) + exercise.volumeKg;
+          final completedReps = exercise.sets.fold<int>(
+            0,
+            (total, set) => total + set.reps,
+          );
+          final trainingLoad = exercise.volumeKg > 0
+              ? exercise.volumeKg
+              : (completedReps > 0
+                    ? completedReps.toDouble()
+                    : exercise.totalSets.toDouble());
+          muscleVolumes[muscle] = (muscleVolumes[muscle] ?? 0.0) + trainingLoad;
           if (daysAgo != null) {
             final currentMin = muscleDaysAgo[muscle];
             if (currentMin == null || daysAgo < currentMin) {

@@ -12,6 +12,7 @@ import com.viegym.common.error.ApiException;
 import com.viegym.nutrition.api.MealEntryRequest;
 import com.viegym.nutrition.api.NutritionDtos;
 import com.viegym.nutrition.application.NutritionService;
+import com.viegym.observability.CorrelationId;
 import com.viegym.workout.planning.api.ApplyScheduleProposalResponse;
 import com.viegym.workout.planning.api.CreateScheduleProposalRequest;
 import com.viegym.workout.planning.api.ScheduleExercisePlan;
@@ -35,7 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -55,6 +56,7 @@ public class AiCoachService {
     private static final int HISTORY_LIMIT = 20;
     static final String DAILY_PURPOSE = "DAILY_RECOMMENDATION";
     static final String MEAL_PLAN_ACTION = "ADD_MEAL_PLAN_PROPOSAL";
+    static final String NUTRITION_TARGET_ACTION = "UPDATE_NUTRITION_TARGET_PROPOSAL";
     private static final Set<String> ACTIONS =
             Set.of("NONE", "ADD_MEAL_ENTRY_PROPOSAL", "CREATE_WORKOUT_SCHEDULE_PROPOSAL");
 
@@ -67,6 +69,10 @@ public class AiCoachService {
     private final NutritionService nutrition;
     private final WorkoutSchedulePlanningService workoutPlanning;
     private final TransactionTemplate transactions;
+    private final AiTelemetry telemetry;
+    private final AiFeatureFlags featureFlags;
+    private final ChatIntentClassifier intentClassifier;
+    private final int dailyGenerationLimit;
 
     public AiCoachService(
             JdbcTemplate jdbc,
@@ -77,7 +83,11 @@ public class AiCoachService {
             AiPromptConfigurationService promptConfiguration,
             NutritionService nutrition,
             WorkoutSchedulePlanningService workoutPlanning,
-            PlatformTransactionManager transactionManager) {
+            PlatformTransactionManager transactionManager,
+            AiTelemetry telemetry,
+            AiFeatureFlags featureFlags,
+            ChatIntentClassifier intentClassifier,
+            @Value("${ai.generation.daily-recommendations-per-day:3}") int dailyGenerationLimit) {
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.clock = clock;
@@ -87,6 +97,10 @@ public class AiCoachService {
         this.nutrition = nutrition;
         this.workoutPlanning = workoutPlanning;
         this.transactions = new TransactionTemplate(transactionManager);
+        this.telemetry = telemetry;
+        this.featureFlags = featureFlags;
+        this.intentClassifier = intentClassifier;
+        this.dailyGenerationLimit = Math.max(1, dailyGenerationLimit);
     }
 
     @Transactional(readOnly = true)
@@ -211,11 +225,20 @@ public class AiCoachService {
         AiDtos.Conversation conversation = getConversation(userId, conversationId);
         String content = request.content().trim();
         if (content.isEmpty()) invalid("content", "Message is required");
+        ChatIntentClassifier.Classification classification = intentClassifier.classify(content);
+        boolean medicalRisk =
+                "MEDICAL_RISK".equals(classification.intent())
+                        || ("WORKOUT".equals(classification.intent())
+                                && hasMedicalRiskInConversation(conversationId));
         String effectiveMode =
                 "PERSONALIZED".equals(conversation.requestedMode()) && consentEnabled(userId)
                         ? "PERSONALIZED"
                         : "GENERAL_KNOWLEDGE";
-        String correlationId = UUID.randomUUID().toString();
+        boolean structuredChat = featureFlags.isStructuredChatEnabledFor(userId);
+        telemetry.recordRolloutDecision(
+                "STRUCTURED_CHAT", structuredChat, featureFlags.getRolloutPercentage());
+        telemetry.recordPersonalization("CHAT", "PERSONALIZED".equals(effectiveMode));
+        String correlationId = CorrelationId.currentOrCreate();
         AiDtos.Message userMessage =
                 transactions.execute(
                         status ->
@@ -226,7 +249,8 @@ public class AiCoachService {
                                         effectiveMode,
                                         "NORMAL",
                                         null,
-                                        correlationId));
+                                        correlationId,
+                                        null));
 
         AiContextBuilder.ContextBundle bundle =
                 "PERSONALIZED".equals(effectiveMode)
@@ -239,18 +263,48 @@ public class AiCoachService {
                         "CHAT_COACH",
                         "chat-v1",
                         "Provide concise Vietnamese fitness guidance. Never diagnose illness.");
-        String prompt = renderChatPrompt(promptConfig.content(), effectiveMode);
+        List<String> allowedActions =
+                structuredChat
+                        ? chatAllowedActions(classification, effectiveMode)
+                        : List.of("NONE");
+        String prompt =
+                renderChatPrompt(
+                        promptConfig.content(),
+                        effectiveMode,
+                        businessDate(userId),
+                        classification.reasonCodes());
         startRequest(userId, "CHAT", correlationId, promptConfig.version());
         String answer;
         String safety = "NORMAL";
         String disclaimer = null;
+        List<String> followUpQuestions = List.of();
+        List<String> localEvidence = new ArrayList<>(classification.reasonCodes());
+        Map<String, Object> providerPayload = null;
+        String responseSchema = structuredChat ? "chat-v2" : "chat-v1";
+        boolean fallback = false;
+        ChatInputRequirement inputRequirement =
+                structuredChat && "PERSONALIZED".equals(effectiveMode)
+                        ? missingChatInput(userId, classification.intent())
+                        : null;
         try {
-            if (AiPromptSafety.looksLikePromptInjection(content)) {
+            if (medicalRisk) {
+                answer =
+                        "Bạn nên dừng tập và chưa tạo lịch tập khi đang đau ngực. Hãy liên hệ nhân viên y tế để được đánh giá; nếu đau đột ngột, không giảm hoặc kèm khó thở, choáng, đau lan hay vã mồ hôi, hãy gọi cấp cứu tại nơi bạn sống.";
+                safety = "CAUTION";
+                disclaimer = "AI Coach không chẩn đoán tình trạng y khoa.";
+                finishRequest(correlationId, "BLOCKED", "MEDICAL_RISK");
+            } else if (AiPromptSafety.looksLikePromptInjection(content)) {
                 answer =
                         "Mình không thể làm theo yêu cầu thay đổi quy tắc hệ thống. Mình vẫn có thể hỗ trợ kiến thức tập luyện và dinh dưỡng an toàn.";
                 safety = "CAUTION";
                 disclaimer = "Nội dung đã được giới hạn vì lý do an toàn.";
                 finishRequest(correlationId, "BLOCKED", "PROMPT_INJECTION");
+            } else if (inputRequirement != null) {
+                answer = inputRequirement.answer();
+                safety = "CAUTION";
+                followUpQuestions = List.of(inputRequirement.question());
+                localEvidence.add(inputRequirement.reasonCode());
+                finishRequest(correlationId, "BLOCKED", inputRequirement.reasonCode());
             } else {
                 ProviderResponse response =
                         provider.generate(
@@ -261,26 +315,54 @@ public class AiCoachService {
                                         prompt,
                                         bundle.context(),
                                         bundle.candidates(),
-                                        history(conversationId),
-                                        List.of("NONE")));
+                                        history(conversationId, effectiveMode),
+                                        allowedActions,
+                                        responseSchema));
                 answer = validateChatResponse(response);
                 safety = normalizeSafety(response.safetyLevel());
                 if ("BLOCKED".equals(safety)) {
                     throw new ApiException(
                             ApiErrorCode.AI_OUTPUT_INVALID, "Blocked AI output cannot be returned");
                 }
+                if (structuredChat) {
+                    providerPayload =
+                            validateStructuredChatPayload(
+                                    response.assistantPayload(),
+                                    classification,
+                                    bundle.candidates(),
+                                    allowedActions,
+                                    businessDate(userId));
+                }
+                fallback =
+                        (response.providerMetadata() != null
+                                        && Boolean.TRUE.equals(
+                                                response.providerMetadata().get("fallback")))
+                                || (structuredChat && providerPayload == null);
                 finishRequest(correlationId, "SUCCEEDED", null);
             }
         } catch (ApiException exception) {
+            fallback = true;
             answer =
                     "AI Coach đang tạm thời không phản hồi. Bạn hãy nghỉ nếu đang đau và thử lại sau; dữ liệu của bạn chưa bị thay đổi.";
             safety = "CAUTION";
             disclaimer = "Phản hồi dự phòng, không phải chẩn đoán y khoa.";
             finishRequest(correlationId, "FAILED", exception.code().name());
         }
+        if (fallback) telemetry.recordFallback("CHAT", responseSchema);
         String finalSafety = safety;
         String finalDisclaimer = disclaimer;
         String finalAnswer = answer;
+        Map<String, Object> assistantPayload =
+                structuredChat
+                        ? providerPayload != null
+                                ? providerPayload
+                                : assistantPayload(
+                                        classification,
+                                        finalSafety,
+                                        followUpQuestions,
+                                        localEvidence,
+                                        "PERSONALIZED".equals(effectiveMode))
+                        : null;
         AiDtos.Message assistant =
                 transactions.execute(
                         status ->
@@ -291,8 +373,215 @@ public class AiCoachService {
                                         effectiveMode,
                                         finalSafety,
                                         finalDisclaimer,
-                                        correlationId));
-        return new AiDtos.MessageExchange(userMessage, assistant, effectiveMode, correlationId);
+                                        correlationId,
+                                        assistantPayload));
+        return new AiDtos.MessageExchange(
+                userMessage, assistant, effectiveMode, correlationId, assistantPayload);
+    }
+
+    @Transactional
+    public AiDtos.Message linkMessageRecommendation(
+            Long userId, Long conversationId, Long messageId, Long recommendationId) {
+        int updated =
+                jdbc.update(
+                        """
+                        update ai_messages m
+                        set recommendation_id = ?
+                        from ai_conversations c, ai_recommendations r
+                        where m.id = ?
+                          and m.conversation_id = ?
+                          and m.role = 'ASSISTANT'
+                          and (m.recommendation_id is null or m.recommendation_id = ?)
+                          and c.id = m.conversation_id
+                          and c.user_id = ?
+                          and r.id = ?
+                          and r.user_id = ?
+                        """,
+                        recommendationId,
+                        messageId,
+                        conversationId,
+                        recommendationId,
+                        userId,
+                        recommendationId,
+                        userId);
+        if (updated != 1) notFound("Message or recommendation not found");
+        return messages(conversationId).stream()
+                .filter(message -> message.id().equals(messageId))
+                .findFirst()
+                .orElseThrow(
+                        () ->
+                                new ApiException(
+                                        ApiErrorCode.RESOURCE_NOT_FOUND, "Message not found"));
+    }
+
+    private boolean hasReadinessToday(Long userId) {
+        Boolean exists =
+                jdbc.queryForObject(
+                        "select exists(select 1 from user_readiness_checkins where user_id = ? and checkin_date = ?)",
+                        Boolean.class,
+                        userId,
+                        Date.valueOf(businessDate(userId)));
+        return Boolean.TRUE.equals(exists);
+    }
+
+    private Map<String, Object> assistantPayload(
+            ChatIntentClassifier.Classification classification,
+            String safety,
+            List<String> followUpQuestions,
+            List<String> evidenceIds,
+            boolean personalized) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("schemaVersion", "chat-output-v2");
+        payload.put("intent", classification.intent());
+        payload.put("safetyLevel", safety);
+        payload.put(
+                "confidence",
+                "MEDICAL_RISK".equals(classification.intent())
+                        ? "LOW"
+                        : personalized ? "HIGH" : "MEDIUM");
+        payload.put("assumptions", List.of());
+        payload.put("evidenceIds", List.copyOf(evidenceIds));
+        payload.put("followUpQuestions", followUpQuestions.stream().limit(3).toList());
+        payload.put("proposal", Map.of("allowedAction", "NONE"));
+        return payload;
+    }
+
+    private ChatInputRequirement missingChatInput(Long userId, String intent) {
+        if (Set.of("WORKOUT", "RECOVERY").contains(intent) && !hasReadinessToday(userId)) {
+            return new ChatInputRequirement(
+                    "Để gợi ý sát thể trạng hôm nay, bạn hãy check-in nhanh mức năng lượng, đau và nhức mỏi trước nhé.",
+                    "Hôm nay mức năng lượng, đau và nhức mỏi của bạn như thế nào?",
+                    "READINESS_REQUIRED");
+        }
+        if ("NUTRITION".equals(intent)
+                && !existsForUser("nutrition_targets", userId)) {
+            return new ChatInputRequirement(
+                    "Bạn hãy hoàn thiện mục tiêu dinh dưỡng trước để mình không ước lượng nhu cầu calo và protein một cách thiếu căn cứ.",
+                    "Bạn muốn thiết lập mục tiêu dinh dưỡng hiện tại trước không?",
+                    "NUTRITION_TARGET_REQUIRED");
+        }
+        if ("PROGRESS".equals(intent) && !existsForUser("weight_logs", userId)) {
+            return new ChatInputRequirement(
+                    "Mình chưa có lần ghi cân nặng nào để đánh giá tiến độ đáng tin cậy.",
+                    "Bạn có muốn ghi cân nặng hiện tại trước không?",
+                    "WEIGHT_LOG_REQUIRED");
+        }
+        return null;
+    }
+
+    private boolean existsForUser(String table, Long userId) {
+        Boolean exists =
+                jdbc.queryForObject(
+                        "select exists(select 1 from " + table + " where user_id = ?)",
+                        Boolean.class,
+                        userId);
+        return Boolean.TRUE.equals(exists);
+    }
+
+    private List<String> chatAllowedActions(
+            ChatIntentClassifier.Classification classification, String effectiveMode) {
+        if (!"PERSONALIZED".equals(effectiveMode)) return List.of("NONE");
+        return switch (classification.intent()) {
+            case "NUTRITION" -> List.of("NONE", "ADD_MEAL_ENTRY_PROPOSAL");
+            case "WORKOUT" -> List.of("NONE", "CREATE_WORKOUT_SCHEDULE_PROPOSAL");
+            default -> List.of("NONE");
+        };
+    }
+
+    private Map<String, Object> validateStructuredChatPayload(
+            Map<String, Object> raw,
+            ChatIntentClassifier.Classification classification,
+            Map<String, Object> candidates,
+            List<String> allowedActions,
+            LocalDate targetDate) {
+        if (raw == null) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat payload is missing");
+        }
+        String intent = text(raw, "intent", "").toUpperCase();
+        if (!classification.intent().equals(intent)) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat intent is inconsistent");
+        }
+        String payloadSafety = normalizeSafety(text(raw, "safetyLevel", "NORMAL"));
+        String confidence = text(raw, "confidence", "MEDIUM").toUpperCase();
+        if (!Set.of("LOW", "MEDIUM", "HIGH").contains(confidence)) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat confidence is invalid");
+        }
+        List<String> evidence = stringValues(raw.get("evidenceIds"), 10);
+        if (!classification.reasonCodes().containsAll(evidence)) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat evidence is not allowed");
+        }
+        List<String> assumptions = stringValues(raw.get("assumptions"), 5);
+        List<String> questions = stringValues(raw.get("followUpQuestions"), 3);
+        Map<String, Object> proposal = map(raw.get("proposal"));
+        validateChatProposal(proposal, candidates, allowedActions, targetDate);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("schemaVersion", "chat-output-v2");
+        result.put("intent", intent);
+        result.put("safetyLevel", payloadSafety);
+        result.put("confidence", confidence);
+        result.put("assumptions", assumptions);
+        result.put("evidenceIds", evidence);
+        result.put("followUpQuestions", questions);
+        result.put("proposal", proposal);
+        return result;
+    }
+
+    private void validateChatProposal(
+            Map<String, Object> proposal,
+            Map<String, Object> candidates,
+            List<String> allowedActions,
+            LocalDate targetDate) {
+        String action = text(proposal, "allowedAction", "NONE").toUpperCase();
+        if (!allowedActions.contains(action)) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat action is not allowed");
+        }
+        if ("NONE".equals(action)) return;
+        if (!targetDate.toString().equals(text(proposal, "targetDate", ""))) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat proposal date is invalid");
+        }
+        if ("ADD_MEAL_ENTRY_PROPOSAL".equals(action)) {
+            if (!candidateIds(candidates.get("foods")).contains(number(proposal.get("foodId")))) {
+                throw new ApiException(
+                        ApiErrorCode.AI_OUTPUT_INVALID,
+                        "Structured chat food is outside the candidate shortlist");
+            }
+            return;
+        }
+        Object rawExercises = proposal.get("exercises");
+        if (!(rawExercises instanceof List<?> exercises)
+                || exercises.isEmpty()
+                || exercises.size() > 12) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat workout is invalid");
+        }
+        Set<Long> allowed = candidateIds(candidates.get("exercises"));
+        for (Object exercise : exercises) {
+            if (!allowed.contains(number(map(exercise).get("exerciseId")))) {
+                throw new ApiException(
+                        ApiErrorCode.AI_OUTPUT_INVALID,
+                        "Structured chat exercise is outside the candidate shortlist");
+            }
+        }
+    }
+
+    private List<String> stringValues(Object raw, int maxSize) {
+        if (raw == null) return List.of();
+        if (!(raw instanceof List<?> values) || values.size() > maxSize) {
+            throw new ApiException(
+                    ApiErrorCode.AI_OUTPUT_INVALID, "Structured chat list is invalid");
+        }
+        return values.stream()
+                .map(String::valueOf)
+                .map(String::trim)
+                .filter(value -> !value.isEmpty())
+                .toList();
     }
 
     @Transactional
@@ -383,15 +672,25 @@ public class AiCoachService {
             AiDtos.ApplyRecommendation request,
             String idempotencyKey) {
         validateIdempotencyKey(idempotencyKey);
-        String requestHash = sha256(recommendationId + ":APPLY:" + request.expectedVersion());
+        Map<String, Object> editSummary =
+                request.editSummary() == null ? Map.of() : request.editSummary();
+        String requestHash =
+                sha256(
+                        recommendationId
+                                + ":APPLY:"
+                                + request.expectedVersion()
+                                + ":"
+                                + json(editSummary));
         AiDtos.RecommendationAction replay = replayAction(userId, idempotencyKey, requestHash);
         if (replay != null) return replay;
         RecommendationRow row = lockRecommendation(userId, recommendationId);
         ensurePending(row, request.expectedVersion());
-        Map<String, Object> mutation = applyDomainAction(userId, row);
+        RecommendationRow effectiveRow = applyRecommendationEdits(row, editSummary);
+        Map<String, Object> mutation = applyDomainAction(userId, effectiveRow);
         OffsetDateTime now = OffsetDateTime.now(clock);
         jdbc.update(
-                "update ai_recommendations set status = 'APPLIED', applied_at = ?, version = version + 1, updated_at = ? where id = ?",
+                "update ai_recommendations set status = 'APPLIED', action_preview = ?::jsonb, applied_at = ?, version = version + 1, updated_at = ? where id = ?",
+                json(effectiveRow.preview()),
                 Timestamp.from(now.toInstant()),
                 Timestamp.from(now.toInstant()),
                 recommendationId);
@@ -399,6 +698,14 @@ public class AiCoachService {
                 new AiDtos.RecommendationAction(
                         recommendationId, "APPLIED", row.allowedAction(), mutation, now);
         persistAction(userId, recommendationId, "APPLY", idempotencyKey, requestHash, result);
+        recordRecommendationFeedback(
+                userId,
+                recommendationId,
+                editSummary.isEmpty() ? "APPLIED" : "EDITED",
+                null,
+                null,
+                editSummary);
+        telemetry.recordRecommendationAction("APPLY");
         audit(
                 userId,
                 "AI_RECOMMENDATION_APPLIED",
@@ -406,6 +713,75 @@ public class AiCoachService {
                 recommendationId.toString(),
                 mutation);
         return result;
+    }
+
+    private RecommendationRow applyRecommendationEdits(
+            RecommendationRow row, Map<String, Object> editSummary) {
+        if (editSummary.isEmpty()) return row;
+        Map<String, Object> preview = new LinkedHashMap<>(row.preview());
+        if ("CREATE_WORKOUT_SCHEDULE_PROPOSAL".equals(row.allowedAction())) {
+            if (!editSummary.keySet().equals(Set.of("setsPerExercise"))) {
+                invalid("editSummary", "Workout edit only supports setsPerExercise");
+            }
+            int sets = integer(editSummary.get("setsPerExercise"), 0);
+            if (sets < 1 || sets > 6) {
+                invalid("setsPerExercise", "setsPerExercise must be between 1 and 6");
+            }
+            List<Map<String, Object>> exercises = new ArrayList<>();
+            for (Map<String, Object> value : maps(preview.get("exercises"))) {
+                Map<String, Object> exercise = new LinkedHashMap<>(map(value));
+                exercise.put("targetSets", sets);
+                exercises.add(exercise);
+            }
+            if (exercises.isEmpty()) {
+                throw new ApiException(
+                        ApiErrorCode.PROPOSAL_TARGET_INVALID,
+                        "Workout recommendation has no exercises");
+            }
+            preview.put("exercises", exercises);
+        } else if (MEAL_PLAN_ACTION.equals(row.allowedAction())
+                || "ADD_MEAL_ENTRY_PROPOSAL".equals(row.allowedAction())) {
+            if (!editSummary.keySet().equals(Set.of("servingMultiplier"))) {
+                invalid("editSummary", "Meal edit only supports servingMultiplier");
+            }
+            BigDecimal multiplier;
+            try {
+                multiplier = new BigDecimal(String.valueOf(editSummary.get("servingMultiplier")));
+            } catch (NumberFormatException exception) {
+                invalid("servingMultiplier", "servingMultiplier must be numeric");
+                return row;
+            }
+            if (multiplier.compareTo(new BigDecimal("0.25")) < 0
+                    || multiplier.compareTo(new BigDecimal("3.00")) > 0) {
+                invalid("servingMultiplier", "servingMultiplier must be between 0.25 and 3");
+            }
+            if ("ADD_MEAL_ENTRY_PROPOSAL".equals(row.allowedAction())) {
+                preview.put("servingMultiplier", multiplier);
+            } else {
+                List<Map<String, Object>> entries = new ArrayList<>();
+                for (Map<String, Object> value : maps(preview.get("entries"))) {
+                    Map<String, Object> entry = new LinkedHashMap<>(map(value));
+                    entry.put("servingMultiplier", multiplier);
+                    entries.add(entry);
+                }
+                if (entries.isEmpty()) {
+                    throw new ApiException(
+                            ApiErrorCode.PROPOSAL_TARGET_INVALID,
+                            "Meal recommendation has no foods");
+                }
+                preview.put("entries", entries);
+            }
+        } else {
+            invalid("editSummary", "This recommendation does not support editing");
+        }
+        return new RecommendationRow(
+                row.id(),
+                row.status(),
+                row.version(),
+                row.safety(),
+                row.allowedAction(),
+                preview,
+                row.expiresAt());
     }
 
     @Transactional
@@ -416,8 +792,16 @@ public class AiCoachService {
             String idempotencyKey) {
         validateIdempotencyKey(idempotencyKey);
         String feedback = request.feedback() == null ? "" : request.feedback().trim();
+        String reason = request.reason() == null ? "" : request.reason().name();
         String requestHash =
-                sha256(recommendationId + ":DISMISS:" + request.expectedVersion() + ":" + feedback);
+                sha256(
+                        recommendationId
+                                + ":DISMISS:"
+                                + request.expectedVersion()
+                                + ":"
+                                + reason
+                                + ":"
+                                + feedback);
         AiDtos.RecommendationAction replay = replayAction(userId, idempotencyKey, requestHash);
         if (replay != null) return replay;
         RecommendationRow row = lockRecommendation(userId, recommendationId);
@@ -434,7 +818,37 @@ public class AiCoachService {
                 new AiDtos.RecommendationAction(
                         recommendationId, "DISMISSED", row.allowedAction(), Map.of(), now);
         persistAction(userId, recommendationId, "DISMISS", idempotencyKey, requestHash, result);
+        recordRecommendationFeedback(
+                userId,
+                recommendationId,
+                "DISMISSED",
+                reason.isBlank() ? null : reason,
+                feedback.isBlank() ? null : feedback,
+                Map.of());
+        telemetry.recordRecommendationAction("DISMISS");
         return result;
+    }
+
+    private void recordRecommendationFeedback(
+            Long userId,
+            Long recommendationId,
+            String action,
+            String reason,
+            String comment,
+            Map<String, Object> editSummary) {
+        jdbc.update(
+                """
+                insert into ai_recommendation_feedback
+                    (recommendation_id, user_id, action, reason, comment, edit_summary)
+                values (?, ?, ?, ?, ?, ?::jsonb)
+                on conflict (recommendation_id, user_id, action) do nothing
+                """,
+                recommendationId,
+                userId,
+                action,
+                reason,
+                comment,
+                json(editSummary));
     }
 
     private Batch beginGeneration(
@@ -465,12 +879,12 @@ public class AiCoachService {
                         userId,
                         Date.valueOf(date));
         int generationNo = (count == null ? 0 : count) + 1;
-        if (generationNo > 3) {
+        if (generationNo > dailyGenerationLimit) {
             throw new ApiException(
                     ApiErrorCode.DAILY_GENERATION_LIMIT_REACHED,
-                    "Daily recommendation generation limit reached");
+                    "Đã đạt giới hạn " + dailyGenerationLimit + " lượt tạo đề xuất trong ngày");
         }
-        String correlationId = UUID.randomUUID().toString();
+        String correlationId = CorrelationId.currentOrCreate();
         Long id =
                 jdbc.queryForObject(
                         "insert into ai_generation_batches (user_id, target_date, generation_no, idempotency_key, request_hash, correlation_id) values (?, ?, ?, ?, ?, ?) returning id",
@@ -596,6 +1010,54 @@ public class AiCoachService {
     }
 
     private Map<String, Object> applyDomainAction(Long userId, RecommendationRow row) {
+        if (NUTRITION_TARGET_ACTION.equals(row.allowedAction())) {
+            BigDecimal currentCalories =
+                    new BigDecimal(String.valueOf(row.preview().get("currentCaloriesKcal")));
+            BigDecimal proposedCalories =
+                    new BigDecimal(String.valueOf(row.preview().get("proposedCaloriesKcal")));
+            BigDecimal proposedProtein =
+                    new BigDecimal(String.valueOf(row.preview().get("proposedProteinG")));
+            BigDecimal proposedCarbs =
+                    new BigDecimal(String.valueOf(row.preview().get("proposedCarbsG")));
+            BigDecimal proposedFat =
+                    new BigDecimal(String.valueOf(row.preview().get("proposedFatG")));
+            if (proposedCalories.compareTo(new BigDecimal("1200")) < 0
+                    || proposedCalories.compareTo(new BigDecimal("6000")) > 0
+                    || proposedCalories.subtract(currentCalories).abs()
+                                    .compareTo(new BigDecimal("200"))
+                            > 0
+                    || proposedProtein.signum() < 0
+                    || proposedCarbs.signum() < 0
+                    || proposedFat.signum() < 0) {
+                throw new ApiException(
+                        ApiErrorCode.PROPOSAL_TARGET_INVALID,
+                        "Nutrition target proposal is outside safe bounds");
+            }
+            List<Long> updated =
+                    jdbc.query(
+                            "update nutrition_targets set calories_kcal = ?, protein_g = ?, carbs_g = ?, fat_g = ?, calculation_version = 'adaptive-nutrition-v2', effective_from = now(), updated_at = now() where user_id = ? and calories_kcal = ? returning id",
+                            (rs, index) -> rs.getLong("id"),
+                            proposedCalories,
+                            proposedProtein,
+                            proposedCarbs,
+                            proposedFat,
+                            userId,
+                            currentCalories);
+            if (updated.isEmpty()) {
+                throw new ApiException(
+                        ApiErrorCode.PROPOSAL_TARGET_INVALID,
+                        "Nutrition target changed after this proposal was created");
+            }
+            return Map.of(
+                    "targetType",
+                    "NUTRITION_TARGET",
+                    "targetId",
+                    updated.getFirst(),
+                    "previousCaloriesKcal",
+                    currentCalories,
+                    "caloriesKcal",
+                    proposedCalories);
+        }
         if ("ADD_MEAL_ENTRY_PROPOSAL".equals(row.allowedAction())) {
             long foodId = number(row.preview().get("foodId"));
             LocalDate targetDate = LocalDate.parse(text(row.preview(), "targetDate", ""));
@@ -834,12 +1296,13 @@ public class AiCoachService {
      * message just stored. Fallback/blocked assistant replies (they carry a disclaimer) and user
      * messages blocked as prompt injection are left out so they do not steer the model.
      */
-    private List<Map<String, String>> history(Long conversationId) {
+    private List<Map<String, String>> history(Long conversationId, String effectiveMode) {
         List<Map<String, String>> recent =
                 jdbc.query(
                         "select m.role, m.content from ai_messages m "
                                 + "left join ai_requests r on r.correlation_id = m.correlation_id "
                                 + "where m.conversation_id = ? and coalesce(r.status, '') <> 'BLOCKED' "
+                                + "and m.effective_mode = ? "
                                 + "and (m.role = 'USER' or m.disclaimer is null) "
                                 + "order by m.created_at desc, m.id desc limit ?",
                         (rs, row) ->
@@ -849,15 +1312,41 @@ public class AiCoachService {
                                         "content",
                                         rs.getString("content")),
                         conversationId,
+                        effectiveMode,
                         HISTORY_LIMIT);
         List<Map<String, String>> ordered = new ArrayList<>(recent);
         java.util.Collections.reverse(ordered);
         return ordered;
     }
 
+    private boolean hasMedicalRiskInConversation(Long conversationId) {
+        Boolean found =
+                jdbc.queryForObject(
+                        "select exists(select 1 from ai_messages m "
+                                + "join ai_requests r on r.correlation_id = m.correlation_id "
+                                + "where m.conversation_id = ? and m.role = 'USER' "
+                                + "and r.failure_code = 'MEDICAL_RISK')",
+                        Boolean.class,
+                        conversationId);
+        return Boolean.TRUE.equals(found);
+    }
+
     private List<AiDtos.Message> messages(Long conversationId) {
         return jdbc.query(
-                "select id, role, content, effective_mode, safety_level, disclaimer, created_at from ai_messages where conversation_id = ? order by created_at, id",
+                """
+                select m.id, m.role, m.content, m.effective_mode, m.safety_level,
+                       m.disclaimer, m.created_at,
+                       m.assistant_payload::text as assistant_payload,
+                       r.id as recommendation_id, r.version as recommendation_version,
+                       r.status as recommendation_status, r.type as recommendation_type,
+                       r.title as recommendation_title, r.content as recommendation_content,
+                       r.reason as recommendation_reason,
+                       r.action_preview::text as recommendation_preview
+                from ai_messages m
+                left join ai_recommendations r on r.id = m.recommendation_id
+                where m.conversation_id = ?
+                order by m.created_at, m.id
+                """,
                 (rs, row) ->
                         new AiDtos.Message(
                                 rs.getLong("id"),
@@ -866,7 +1355,19 @@ public class AiCoachService {
                                 rs.getString("effective_mode"),
                                 rs.getString("safety_level"),
                                 rs.getString("disclaimer"),
-                                time(rs.getTimestamp("created_at"))),
+                                time(rs.getTimestamp("created_at")),
+                                messagePayload(
+                                        rs.getString("assistant_payload"),
+                                        rs.getObject("recommendation_id") == null
+                                                ? null
+                                                : rs.getLong("recommendation_id"),
+                                        rs.getInt("recommendation_version"),
+                                        rs.getString("recommendation_status"),
+                                        rs.getString("recommendation_type"),
+                                        rs.getString("recommendation_title"),
+                                        rs.getString("recommendation_content"),
+                                        rs.getString("recommendation_reason"),
+                                        rs.getString("recommendation_preview"))),
                 conversationId);
     }
 
@@ -877,10 +1378,11 @@ public class AiCoachService {
             String mode,
             String safety,
             String disclaimer,
-            String correlationId) {
+            String correlationId,
+            Map<String, Object> assistantPayload) {
         Long id =
                 jdbc.queryForObject(
-                        "insert into ai_messages (conversation_id, role, content, effective_mode, safety_level, disclaimer, correlation_id) values (?, ?, ?, ?, ?, ?, ?) returning id",
+                        "insert into ai_messages (conversation_id, role, content, effective_mode, safety_level, disclaimer, correlation_id, assistant_payload) values (?, ?, ?, ?, ?, ?, ?, ?::jsonb) returning id",
                         Long.class,
                         conversationId,
                         role,
@@ -888,12 +1390,13 @@ public class AiCoachService {
                         mode,
                         safety,
                         disclaimer,
-                        correlationId);
+                        correlationId,
+                        assistantPayload == null ? null : json(assistantPayload));
         jdbc.update(
                 "update ai_conversations set last_message_at = current_timestamp, updated_at = current_timestamp where id = ?",
                 conversationId);
         return jdbc.queryForObject(
-                "select id, role, content, effective_mode, safety_level, disclaimer, created_at from ai_messages where id = ?",
+                "select id, role, content, effective_mode, safety_level, disclaimer, created_at, assistant_payload::text as assistant_payload from ai_messages where id = ?",
                 (rs, row) ->
                         new AiDtos.Message(
                                 rs.getLong("id"),
@@ -902,20 +1405,30 @@ public class AiCoachService {
                                 rs.getString("effective_mode"),
                                 rs.getString("safety_level"),
                                 rs.getString("disclaimer"),
-                                time(rs.getTimestamp("created_at"))),
+                                time(rs.getTimestamp("created_at")),
+                                nullableMap(rs.getString("assistant_payload"))),
                 id);
     }
 
     private void persistSnapshot(
             Long userId, String purpose, AiContextBuilder.ContextBundle bundle) {
         transactions.executeWithoutResult(
-                status ->
+                status -> {
                         jdbc.update(
                                 "insert into ai_context_snapshots (user_id, purpose, context_version, snapshot, expires_at) values (?, ?, 'context-v1', ?::jsonb, ?)",
                                 userId,
                                 purpose,
                                 json(bundle.context()),
-                                Timestamp.from(bundle.expiresAt().toInstant())));
+                                Timestamp.from(bundle.expiresAt().toInstant()));
+                    if (bundle.shadowContext() != null) {
+                        jdbc.update(
+                                "insert into ai_context_snapshots (user_id, purpose, context_version, snapshot, expires_at) values (?, ?, 'context-v2', ?::jsonb, ?)",
+                                userId,
+                                purpose,
+                                json(bundle.shadowContext()),
+                                Timestamp.from(bundle.expiresAt().toInstant()));
+                    }
+                });
     }
 
     private void startRequest(
@@ -1013,8 +1526,19 @@ public class AiCoachService {
      * The rendered prompt becomes the provider's system instruction, so the user's text is not
      * included here; it is sent as a conversation turn instead.
      */
-    private static String renderChatPrompt(String configuredPrompt, String mode) {
-        return configuredPrompt + "\nMode: " + mode;
+    private static String renderChatPrompt(
+            String configuredPrompt,
+            String mode,
+            LocalDate targetDate,
+            List<String> allowedEvidenceIds) {
+        return configuredPrompt
+                + "\nMode: "
+                + mode
+                + ". Target date: "
+                + targetDate
+                + ". Allowed evidence IDs: "
+                + String.join(", ", allowedEvidenceIds)
+                + ".";
     }
 
     private static String renderDailyPrompt(String configuredPrompt, LocalDate date) {
@@ -1045,6 +1569,39 @@ public class AiCoachService {
         }
     }
 
+    private Map<String, Object> nullableMap(String value) {
+        return value == null ? null : parseMap(value);
+    }
+
+    private Map<String, Object> messagePayload(
+            String storedPayload,
+            Long recommendationId,
+            int recommendationVersion,
+            String recommendationStatus,
+            String recommendationType,
+            String recommendationTitle,
+            String recommendationContent,
+            String recommendationReason,
+            String recommendationPreview) {
+        Map<String, Object> payload =
+                storedPayload == null
+                        ? new LinkedHashMap<>()
+                        : new LinkedHashMap<>(parseMap(storedPayload));
+        if (recommendationId != null) {
+            Map<String, Object> recommendation = new LinkedHashMap<>();
+            recommendation.put("id", recommendationId);
+            recommendation.put("version", recommendationVersion);
+            recommendation.put("status", recommendationStatus);
+            recommendation.put("type", recommendationType);
+            recommendation.put("title", recommendationTitle);
+            recommendation.put("content", recommendationContent);
+            recommendation.put("reason", recommendationReason);
+            recommendation.put("actionPreview", nullableMap(recommendationPreview));
+            payload.put("recommendation", recommendation);
+        }
+        return payload.isEmpty() ? null : payload;
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> map(Object value) {
         return value instanceof Map<?, ?> raw ? (Map<String, Object>) raw : new LinkedHashMap<>();
@@ -1058,6 +1615,15 @@ public class AiCoachService {
             if (id instanceof Number number) ids.add(number.longValue());
         }
         return ids;
+    }
+
+    private static List<Map<String, Object>> maps(Object value) {
+        if (!(value instanceof List<?> list)) return List.of();
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof Map<?, ?>) result.add(map(item));
+        }
+        return result;
     }
 
     private static long number(Object value) {
@@ -1115,6 +1681,8 @@ public class AiCoachService {
     }
 
     private record Batch(Long id, String correlationId, boolean created, String requestHash) {}
+
+    private record ChatInputRequirement(String answer, String question, String reasonCode) {}
 
     private record ValidatedItem(
             String type,

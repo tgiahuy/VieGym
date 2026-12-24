@@ -1,6 +1,7 @@
 package com.viegym.ai.api;
 
 import com.viegym.ai.application.AiCoachService;
+import com.viegym.ai.application.AiPersonalizationService;
 import com.viegym.ai.application.AiPlanService;
 import com.viegym.common.api.ApiResponse;
 import jakarta.validation.Valid;
@@ -25,10 +26,15 @@ import org.springframework.web.bind.annotation.RestController;
 public class AiController {
     private final AiCoachService service;
     private final AiPlanService plans;
+    private final AiPersonalizationService personalization;
 
-    public AiController(AiCoachService service, AiPlanService plans) {
+    public AiController(
+            AiCoachService service,
+            AiPlanService plans,
+            AiPersonalizationService personalization) {
         this.service = service;
         this.plans = plans;
+        this.personalization = personalization;
     }
 
     @GetMapping("/consent")
@@ -40,6 +46,18 @@ public class AiController {
     ApiResponse<AiDtos.Consent> updateConsent(
             @Valid @RequestBody AiDtos.UpdateConsent request, @AuthenticationPrincipal Jwt jwt) {
         return ApiResponse.success(service.updateConsent(userId(jwt), request));
+    }
+
+    @GetMapping("/personalization/status")
+    ApiResponse<AiDtos.PersonalizationStatus> personalizationStatus(
+            @AuthenticationPrincipal Jwt jwt) {
+        return ApiResponse.success(personalization.status(userId(jwt)));
+    }
+
+    @GetMapping("/personalization/data-summary")
+    ApiResponse<AiDtos.PersonalizationDataSummary> personalizationDataSummary(
+            @AuthenticationPrincipal Jwt jwt) {
+        return ApiResponse.success(personalization.dataSummary(userId(jwt)));
     }
 
     @PostMapping("/conversations")
@@ -67,6 +85,17 @@ public class AiController {
             @Valid @RequestBody AiDtos.SendMessage request,
             @AuthenticationPrincipal Jwt jwt) {
         return ApiResponse.success(service.sendMessage(userId(jwt), id, request));
+    }
+
+    @PutMapping("/conversations/{conversationId}/messages/{messageId}/recommendation")
+    ApiResponse<AiDtos.Message> linkMessageRecommendation(
+            @PathVariable Long conversationId,
+            @PathVariable Long messageId,
+            @Valid @RequestBody AiDtos.LinkMessageRecommendation request,
+            @AuthenticationPrincipal Jwt jwt) {
+        return ApiResponse.success(
+                service.linkMessageRecommendation(
+                        userId(jwt), conversationId, messageId, request.recommendationId()));
     }
 
     @GetMapping("/recommendations/daily")

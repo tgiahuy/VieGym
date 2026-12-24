@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/config/env_config.dart';
 import '../../../core/network/api_error_handler.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../shared/widgets/exercise_tag_chip.dart';
@@ -10,6 +11,9 @@ import '../../ai/data/ai_repository.dart';
 import '../../ai/domain/ai_plan_models.dart';
 import '../../ai/presentation/widgets/ai_personalization_banner.dart';
 import '../../onboarding/application/health_profile_controller.dart';
+import '../../readiness/application/readiness_controller.dart';
+import '../../readiness/presentation/readiness_checkin_sheet.dart';
+import '../../readiness/presentation/readiness_status_banner.dart';
 import '../application/workout_schedule_controller.dart';
 import '../application/workout_session_controller.dart';
 import '../data/exercise_catalog.dart';
@@ -634,6 +638,7 @@ class _AiWorkoutGenerateScreenState
   /// backend is unreachable or returns an error.
   Future<void> _generatePlan() async {
     HapticFeedback.mediumImpact();
+    if (!await _ensureReadiness()) return;
     setState(() => _isGenerating = true);
     try {
       final plan = await ref
@@ -674,6 +679,43 @@ class _AiWorkoutGenerateScreenState
         ),
       );
     }
+  }
+
+  Future<bool> _ensureReadiness() async {
+    if (!EnvConfig.aiReadinessEnabled) return true;
+    final current = await ref.read(readinessProvider.notifier).loadToday();
+    if (!mounted) return false;
+    if (current?.requiresSafetyPause ?? false) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Mức đau hôm nay chưa phù hợp để tạo buổi tập cường độ. Bạn có thể sửa lại thể trạng nếu đã nhập nhầm.',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return false;
+    }
+    if (current != null) return true;
+    final result = await showReadinessCheckinSheet(
+      context,
+      ref: ref,
+      availableMinutes: _durationMinutes.round(),
+    );
+    if (!mounted) return false;
+    if (result == ReadinessPromptResult.savedHighPain) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Đã lưu thể trạng. AI sẽ không tạo buổi tập cường độ khi mức đau đang cao.',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return false;
+    }
+    return result == ReadinessPromptResult.saved ||
+        result == ReadinessPromptResult.skipped;
   }
 
   /// Offline on-device generator, used only when the backend is unavailable.
@@ -1246,6 +1288,8 @@ class _AiWorkoutGenerateScreenState
                                 .toSet()
                                 .join(' • '),
                       durationMinutes: _durationMinutes.round(),
+                      sourceType: 'AI',
+                      proposalId: item.proposalId,
                       plannedExercises: draft == null
                           ? const []
                           : draft.exercises
@@ -2257,6 +2301,7 @@ class _AiWorkoutGenerateScreenState
               message:
                   'Bật Cá nhân hoá để AI chọn mức tạ theo lịch sử tập và tránh nhóm cơ chưa phục hồi.',
             ),
+            ReadinessStatusBanner(availableMinutes: _durationMinutes.round()),
             // ── AI Hero Banner Card ───────────────────────────────────────
             Container(
               padding: const EdgeInsets.all(16),

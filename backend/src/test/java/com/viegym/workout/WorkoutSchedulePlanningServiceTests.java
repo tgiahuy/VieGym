@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.viegym.common.error.ApiException;
+import com.viegym.common.error.ApiValidationException;
 import com.viegym.identity.UserProfileRepository;
 import com.viegym.workout.planning.api.CreateScheduleProposalRequest;
 import com.viegym.workout.planning.api.ScheduleExercisePlan;
@@ -151,6 +152,172 @@ class WorkoutSchedulePlanningServiceTests {
         var retry = planning.apply(userId, proposal.id());
         assertThat(retry.schedules()).hasSize(2);
         assertThat(jdbc.queryForObject("select count(*) from workout_schedules", Integer.class))
+                .isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("manual one-day workout can be backfilled for a past date")
+    void manualOneDayWorkoutCanBeBackfilled() {
+        LocalDate yesterday = LocalDate.now(clock).minusDays(1);
+        var request =
+                new CreateScheduleProposalRequest(
+                        "MANUAL",
+                        "ONE_DAY",
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new ScheduleProposalItemRequest(
+                                        yesterday,
+                                        LocalTime.of(18, 30),
+                                        "Past workout",
+                                        List.of(exercise(1)))));
+
+        var proposal = planning.createProposal(userId, request);
+        var applied = planning.apply(userId, proposal.id());
+
+        assertThat(applied.schedules()).hasSize(1);
+        assertThat(applied.schedules().get(0).scheduledDate()).isEqualTo(yesterday);
+    }
+
+    @Test
+    @DisplayName("AI proposals still reject past dates")
+    void aiProposalStillRejectsPastDates() {
+        LocalDate yesterday = LocalDate.now(clock).minusDays(1);
+        var request =
+                new CreateScheduleProposalRequest(
+                        "AI",
+                        "ONE_DAY",
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new ScheduleProposalItemRequest(
+                                        yesterday,
+                                        LocalTime.of(18, 30),
+                                        "Past AI workout",
+                                        List.of(exercise(1)))));
+
+        assertThatThrownBy(() -> planning.createProposal(userId, request))
+                .isInstanceOf(ApiValidationException.class);
+    }
+
+    @Test
+    @DisplayName("AI roadmap applies sessions across multiple weeks atomically")
+    void aiRoadmapAppliesAcrossMultipleWeeks() {
+        ScheduleExercisePlan exercise = exercise(1);
+        var request =
+                new CreateScheduleProposalRequest(
+                        "AI",
+                        "ROADMAP",
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new ScheduleProposalItemRequest(
+                                        monday,
+                                        LocalTime.of(18, 30),
+                                        "Roadmap week 1",
+                                        List.of(exercise)),
+                                new ScheduleProposalItemRequest(
+                                        monday.plusWeeks(1),
+                                        LocalTime.of(18, 30),
+                                        "Roadmap week 2",
+                                        List.of(exercise)),
+                                new ScheduleProposalItemRequest(
+                                        monday.plusWeeks(3),
+                                        LocalTime.of(18, 30),
+                                        "Roadmap week 4",
+                                        List.of(exercise))));
+
+        var proposal = planning.createProposal(userId, request);
+        assertThat(proposal.scope()).isEqualTo("ROADMAP");
+        assertThat(proposal.items()).hasSize(3);
+
+        var applied = planning.apply(userId, proposal.id());
+        assertThat(applied.status()).isEqualTo("APPLIED");
+        assertThat(applied.schedules())
+                .extracting(schedule -> schedule.sourceType())
+                .containsOnly("AI");
+        assertThat(applied.schedules())
+                .extracting(schedule -> schedule.proposalScope())
+                .containsOnly("ROADMAP");
+        assertThat(applied.schedules())
+                .extracting(schedule -> schedule.scheduledDate())
+                .containsExactly(monday, monday.plusWeeks(1), monday.plusWeeks(3));
+        assertThat(jdbc.queryForObject("select count(*) from workout_schedules", Integer.class))
+                .isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("a new personalized AI roadmap replaces the previous planned roadmap")
+    void aiRoadmapCanReplacePreviousPlannedRoadmap() {
+        ScheduleExercisePlan exercise = exercise(1);
+        var firstRequest =
+                new CreateScheduleProposalRequest(
+                        "AI",
+                        "ROADMAP",
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new ScheduleProposalItemRequest(
+                                        monday,
+                                        LocalTime.of(18, 30),
+                                        "Old AI week 1",
+                                        List.of(exercise)),
+                                new ScheduleProposalItemRequest(
+                                        monday.plusWeeks(1),
+                                        LocalTime.of(18, 30),
+                                        "Old AI week 2",
+                                        List.of(exercise))));
+        var firstProposal = planning.createProposal(userId, firstRequest);
+        var firstApplied = planning.apply(userId, firstProposal.id());
+
+        var replacementRequest =
+                new CreateScheduleProposalRequest(
+                        "AI",
+                        "ROADMAP",
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new ScheduleProposalItemRequest(
+                                        monday,
+                                        LocalTime.of(18, 30),
+                                        "New AI week 1",
+                                        List.of(exercise)),
+                                new ScheduleProposalItemRequest(
+                                        monday.plusWeeks(1),
+                                        LocalTime.of(18, 30),
+                                        "New AI week 2",
+                                        List.of(exercise))));
+        var replacementProposal = planning.createProposal(userId, replacementRequest, true);
+        var replacementApplied = planning.apply(userId, replacementProposal.id(), true);
+
+        assertThat(replacementApplied.schedules())
+                .extracting(schedule -> schedule.title())
+                .containsExactly("New AI week 1", "New AI week 2");
+        assertThat(replacementApplied.schedules())
+                .extracting(schedule -> schedule.id())
+                .doesNotContainAnyElementsOf(
+                        firstApplied.schedules().stream().map(schedule -> schedule.id()).toList());
+        assertThat(
+                        jdbc.queryForObject(
+                                "select count(*) from workout_schedules where user_id = ? and source_type = 'AI' and status = 'CANCELLED'",
+                                Integer.class,
+                                userId))
+                .isEqualTo(2);
+        assertThat(
+                        jdbc.queryForObject(
+                                "select count(*) from workout_schedules where user_id = ? and source_type = 'AI' and status = 'PLANNED'",
+                                Integer.class,
+                                userId))
                 .isEqualTo(2);
     }
 

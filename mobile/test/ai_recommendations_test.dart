@@ -60,10 +60,9 @@ void main() {
     test(
       'dismissRecommendation updates status to dismissed and removes from active',
       () async {
+        final repository = _FakeAiRepository();
         final container = ProviderContainer(
-          overrides: [
-            aiRepositoryProvider.overrideWithValue(_FakeAiRepository()),
-          ],
+          overrides: [aiRepositoryProvider.overrideWithValue(repository)],
         );
         addTearDown(container.dispose);
 
@@ -71,11 +70,18 @@ void main() {
         await container.read(aiCoachProvider.notifier).refreshRecommendations();
         await container
             .read(aiCoachProvider.notifier)
-            .dismissRecommendation('rec_legs_recovered_today');
+            .dismissRecommendation(
+              'rec_legs_recovered_today',
+              feedback: 'Không phù hợp mục tiêu của tôi',
+            );
 
         final state = container.read(aiCoachProvider);
         expect(state.activeRecommendations.length, 1);
         expect(state.activeRecommendations.first.id, 'rec_upper_push_today');
+        expect(
+          repository.lastDismissFeedback,
+          'Không phù hợp mục tiêu của tôi',
+        );
       },
     );
   });
@@ -229,11 +235,45 @@ void main() {
         expect(find.text('Áp dụng ngay'), findsNothing);
       },
     );
+
+    testWidgets('AiTabScreen asks for a reason before dismissing', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      final repository = _FakeAiRepository();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [aiRepositoryProvider.overrideWithValue(repository)],
+          child: const MaterialApp(home: AiTabScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.close_rounded).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Vì sao đề xuất này chưa phù hợp?'), findsOneWidget);
+
+      await tester.tap(find.text('Không phù hợp mục tiêu của tôi'));
+      await tester.pumpAndSettle();
+
+      expect(repository.lastDismissFeedback, 'Không phù hợp mục tiêu của tôi');
+      expect(repository.lastDismissReason, 'NOT_RELEVANT');
+      expect(find.textContaining('Đã ghi nhận phản hồi'), findsOneWidget);
+    });
   });
 }
 
 class _FakeAiRepository extends AiRepository {
   _FakeAiRepository() : super(Dio());
+
+  String? lastDismissFeedback;
+  String? lastDismissReason;
 
   @override
   Future<List<AiRecommendation>> getDailyRecommendations() async =>
@@ -243,7 +283,22 @@ class _FakeAiRepository extends AiRepository {
   Future<void> apply(AiRecommendation recommendation) async {}
 
   @override
-  Future<void> dismiss(AiRecommendation recommendation) async {}
+  Future<void> dismiss(
+    AiRecommendation recommendation, {
+    String? feedback,
+  }) async {
+    lastDismissFeedback = feedback;
+  }
+
+  @override
+  Future<void> dismissWithReason(
+    AiRecommendation recommendation, {
+    String? reason,
+    String? feedback,
+  }) async {
+    lastDismissReason = reason;
+    lastDismissFeedback = feedback;
+  }
 }
 
 const _recommendations = [

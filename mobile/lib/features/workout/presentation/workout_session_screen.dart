@@ -16,6 +16,7 @@ import '../domain/workout_models.dart';
 import 'widgets/body_muscle_map.dart';
 import 'widgets/exercise_thumbnail.dart';
 import 'widgets/rest_timer_overlay.dart';
+import 'widgets/workout_feedback_sheet.dart';
 
 class WorkoutSessionScreen extends ConsumerStatefulWidget {
   const WorkoutSessionScreen({super.key});
@@ -571,7 +572,10 @@ class _WorkoutSessionScreenState extends ConsumerState<WorkoutSessionScreen> {
                 icon: const Icon(Icons.add_rounded, color: Colors.white),
                 label: const Text(
                   'Thêm hiệp cho bài này',
-                  style: TextStyle(fontWeight: FontWeight.w800, color: Colors.white),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
@@ -961,6 +965,34 @@ class _WorkoutSessionScreenState extends ConsumerState<WorkoutSessionScreen> {
       prCount: calculatedPrs,
     );
 
+    String? syncedScheduleId;
+    int? workoutLogId;
+    final scheduledWorkoutDate = ref
+        .read(workoutScheduleProvider)
+        .schedules
+        .where((schedule) => schedule.id == session.id)
+        .lastOrNull
+        ?.date;
+    try {
+      final scheduleController = ref.read(workoutScheduleProvider.notifier);
+      syncedScheduleId = await scheduleController.persistCompletedSession(
+        session,
+        durationSeconds: _elapsedSeconds,
+        workoutDate: scheduledWorkoutDate,
+      );
+      workoutLogId = scheduleController.lastFinishedWorkoutLogId;
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Buổi tập đã được ghi nhận trên thiết bị, nhưng chưa thể đồng bộ danh sách bài tập lên máy chủ.',
+            ),
+          ),
+        );
+      }
+    }
+
     ref
         .read(workoutScheduleProvider.notifier)
         .recordWorkoutCompletion(
@@ -969,11 +1001,21 @@ class _WorkoutSessionScreenState extends ConsumerState<WorkoutSessionScreen> {
           totalVolumeKg: session.totalVolumeKg,
           completedSets: session.completedSets,
           prCount: calculatedPrs,
+          date: scheduledWorkoutDate,
           targetMuscles: allMuscles.toList(),
           exercises: completedExercises,
+          scheduleId: syncedScheduleId,
         );
+    if (syncedScheduleId != null) {
+      await ref.read(progressProvider.notifier).fetchPersonalRecords();
+    }
     ref.read(workoutSessionProvider.notifier).finalizeSession();
 
+    if (!context.mounted) return;
+    if (workoutLogId != null) {
+      await showWorkoutFeedbackSheet(context, workoutLogId: workoutLogId);
+      if (!context.mounted) return;
+    }
     context.push('/workout/summary', extra: summaryData);
   }
 }

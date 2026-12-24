@@ -74,6 +74,17 @@ public class WorkoutScheduleController {
         return ResponseEntity.ok(ApiResponse.success(response));
     }
 
+    @PutMapping("/{id}/exercises")
+    public ResponseEntity<ApiResponse<WorkoutScheduleResponse>> updateScheduleExercises(
+            @PathVariable Long id,
+            @RequestBody UpdateScheduleExercisesRequest request,
+            @AuthenticationPrincipal Jwt jwt) {
+        Long userId = Long.valueOf(jwt.getSubject());
+        WorkoutScheduleResponse response =
+                service.replaceScheduleExercises(userId, id, request.exercises());
+        return ResponseEntity.ok(ApiResponse.success(response));
+    }
+
     @DeleteMapping("/{id}")
     public ResponseEntity<ApiResponse<Void>> cancelSchedule(
             @PathVariable Long id,

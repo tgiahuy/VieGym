@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../onboarding/application/health_profile_controller.dart';
+import '../../onboarding/data/health_profile_repository.dart';
 import '../../onboarding/domain/user_profile_models.dart';
 import '../../profile/presentation/settings_screen.dart';
 import '../../workout/application/workout_schedule_controller.dart';
@@ -39,8 +40,8 @@ class _AiPersonalizedScheduleScreenState
     'treadmill': 'TREADMILL',
   };
 
-  static const List<int> _weekOptions = [2, 4, 8, 12];
-  static const List<int> _durationOptions = [30, 45, 60, 75];
+  static const List<int> _weekOptions = [2, 4, 8, 12, 16, 24, 52];
+  static const List<int> _durationOptions = [30, 45, 60, 75, 90, 120];
   static const List<String> _weekdayLabels = [
     'T2',
     'T3',
@@ -59,7 +60,11 @@ class _AiPersonalizedScheduleScreenState
   TimeOfDay _preferredTime = const TimeOfDay(hour: 18, minute: 0);
   late Set<int> _selectedWeekdays; // 1 = Mon .. 7 = Sun
   final TextEditingController _goalNoteController = TextEditingController();
+  final TextEditingController _nicknameController = TextEditingController();
+  final TextEditingController _targetWeightController = TextEditingController();
 
+  bool _isLoadingProfile = true;
+  bool _isSavingProfile = false;
   bool _isGenerating = false;
   bool _isApplying = false;
   bool _generatedFromAi = false;
@@ -69,12 +74,17 @@ class _AiPersonalizedScheduleScreenState
   @override
   void initState() {
     super.initState();
-    final profile = ref.read(healthProfileProvider);
+    _applyProfileToForm(ref.read(healthProfileProvider));
+    Future<void>.microtask(_loadAuthoritativeProfile);
+  }
+
+  void _applyProfileToForm(HealthProfile profile) {
     _selectedGoal = profile.goal;
-    _sessionMinutes = _durationOptions.contains(profile.sessionDurationMinutes)
-        ? profile.sessionDurationMinutes
-        : 45;
+    _sessionMinutes = profile.sessionDurationMinutes.clamp(15, 240);
+    _durationWeeks = profile.roadmapWeeks.clamp(2, 52);
     _selectedWeekdays = _defaultWeekdaysForCount(profile.workoutDaysPerWeek);
+    _nicknameController.text = profile.nickname;
+    _targetWeightController.text = profile.targetWeightKg.toString();
     _intensity = switch (profile.experience) {
       TrainingExperience.beginner => 'LOW',
       TrainingExperience.intermediate => 'MODERATE',
@@ -82,16 +92,32 @@ class _AiPersonalizedScheduleScreenState
     };
   }
 
+  Future<void> _loadAuthoritativeProfile() async {
+    final loaded = await ref
+        .read(healthProfileProvider.notifier)
+        .loadProfileFromRemote();
+    if (!mounted) return;
+    setState(() {
+      if (loaded) {
+        _applyProfileToForm(ref.read(healthProfileProvider));
+      }
+      _isLoadingProfile = false;
+    });
+  }
+
   @override
   void dispose() {
     _goalNoteController.dispose();
+    _nicknameController.dispose();
+    _targetWeightController.dispose();
     super.dispose();
   }
 
   static DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
 
   static Set<int> _defaultWeekdaysForCount(int count) {
-    return switch (count.clamp(2, 6)) {
+    return switch (count.clamp(1, 7)) {
+      1 => {DateTime.monday},
       2 => {DateTime.monday, DateTime.thursday},
       3 => {DateTime.monday, DateTime.wednesday, DateTime.friday},
       4 => {
@@ -107,7 +133,7 @@ class _AiPersonalizedScheduleScreenState
         DateTime.friday,
         DateTime.saturday,
       },
-      _ => {
+      6 => {
         DateTime.monday,
         DateTime.tuesday,
         DateTime.wednesday,
@@ -115,7 +141,26 @@ class _AiPersonalizedScheduleScreenState
         DateTime.friday,
         DateTime.saturday,
       },
+      _ => {
+        DateTime.monday,
+        DateTime.tuesday,
+        DateTime.wednesday,
+        DateTime.thursday,
+        DateTime.friday,
+        DateTime.saturday,
+        DateTime.sunday,
+      },
     };
+  }
+
+  List<int> get _visibleWeekOptions {
+    final values = {..._weekOptions, _durationWeeks}.toList()..sort();
+    return values;
+  }
+
+  List<int> get _visibleDurationOptions {
+    final values = {..._durationOptions, _sessionMinutes}.toList()..sort();
+    return values;
   }
 
   DateTime get _endDate =>
@@ -385,6 +430,72 @@ class _AiPersonalizedScheduleScreenState
     ];
   }
 
+  TrainingExperience get _selectedExperience => switch (_intensity) {
+    'LOW' => TrainingExperience.beginner,
+    'HIGH' => TrainingExperience.advanced,
+    _ => TrainingExperience.intermediate,
+  };
+
+  Future<bool> _savePersonalization({bool showSuccess = true}) async {
+    if (_isSavingProfile) return false;
+    final parsedTarget = double.tryParse(
+      _targetWeightController.text.trim().replaceAll(',', '.'),
+    );
+    if (parsedTarget == null || parsedTarget < 25 || parsedTarget > 300) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Cân nặng mục tiêu phải nằm trong khoảng 25–300 kg.'),
+        ),
+      );
+      return false;
+    }
+
+    setState(() => _isSavingProfile = true);
+    final notifier = ref.read(healthProfileProvider.notifier);
+    notifier.updateProfile(
+      nickname: _nicknameController.text.trim(),
+      targetWeightKg: parsedTarget.round(),
+      goal: _selectedGoal,
+      experience: _selectedExperience,
+      workoutDaysPerWeek: _selectedWeekdays.length,
+      sessionDurationMinutes: _sessionMinutes,
+      roadmapWeeks: _durationWeeks,
+    );
+
+    try {
+      await notifier.saveEditedProfile();
+      if (!mounted) return false;
+      _applyProfileToForm(ref.read(healthProfileProvider));
+      if (showSuccess) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Đã lưu thông tin cá nhân hoá. AI sẽ dùng dữ liệu mới cho các đề xuất tiếp theo.',
+            ),
+          ),
+        );
+      }
+      return true;
+    } catch (error) {
+      if (!mounted) return false;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error is HealthProfileApiException
+                ? error.message
+                : 'Không thể lưu thông tin cá nhân hoá. Vui lòng thử lại.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+      return false;
+    } finally {
+      if (mounted) {
+        setState(() => _isSavingProfile = false);
+      }
+    }
+  }
+
   Future<void> _generateSchedule() async {
     if (_selectedWeekdays.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -394,6 +505,8 @@ class _AiPersonalizedScheduleScreenState
       );
       return;
     }
+
+    if (!await _savePersonalization(showSuccess: false)) return;
 
     HapticFeedback.mediumImpact();
     setState(() => _isGenerating = true);
@@ -560,40 +673,10 @@ class _AiPersonalizedScheduleScreenState
     setState(() => _isApplying = true);
     HapticFeedback.mediumImpact();
 
-    final items = _generatedSessions.asMap().entries.map((entry) {
-      final idx = entry.key;
-      final s = entry.value;
-      return WorkoutScheduleItem(
-        id: 'ai_plan_${DateTime.now().millisecondsSinceEpoch}_$idx',
-        date: _formatIsoDate(s.date),
-        time: s.time,
-        title: s.title,
-        targetMuscles: s.targetMuscles,
-        durationMinutes: s.durationMinutes,
-        status: ScheduleStatus.planned,
-        plannedExercises: s.exercises
-            .map(
-              (e) => PlannedExercisePreview(
-                name: e.name,
-                setsReps: e.setsReps,
-                primaryMuscle: e.primaryMuscle,
-              ),
-            )
-            .toList(),
-      );
-    }).toList();
-
-    // Merge into local schedule controller immediately so the user sees it right away
-    ref.read(workoutScheduleProvider.notifier).mergeAppliedSchedules(items);
-
-    // Best-effort sync of the first week's sessions to backend proposal API
     try {
       final planningRepo = ref.read(workoutSchedulePlanningRepositoryProvider);
-      final firstWeek = _generatedSessions
-          .where((s) => s.weekNumber == 1)
-          .toList();
       final draftDays = <ScheduleDraftDay>[];
-      for (final s in firstWeek) {
+      for (final s in _generatedSessions) {
         final draftExercises = <ScheduleDraftExercise>[];
         for (final ex in s.exercises) {
           final def =
@@ -621,31 +704,80 @@ class _AiPersonalizedScheduleScreenState
           ),
         );
       }
-      if (draftDays.isNotEmpty) {
-        final proposal = await planningRepo.createDirectProposal(
-          sourceType: 'AI',
-          days: draftDays,
+
+      final proposal = await planningRepo.createDirectProposal(
+        sourceType: 'AI',
+        days: draftDays,
+        replaceExisting: true,
+      );
+      final applied = await planningRepo.applyProposal(
+        proposal.id,
+        replaceExisting: true,
+      );
+      if (applied.length != draftDays.length) {
+        throw const WorkoutPlanningException(
+          'Máy chủ chưa lưu đủ toàn bộ lộ trình. Vui lòng thử lại.',
         );
-        await planningRepo.applyProposal(proposal.id);
       }
-    } catch (_) {
-      // Offline or unmapped exercises: local schedule is already updated.
+
+      final items = applied.map((serverSchedule) {
+        final date = _formatIsoDate(serverSchedule.date);
+        final time = serverSchedule.time.length >= 5
+            ? serverSchedule.time.substring(0, 5)
+            : serverSchedule.time;
+        final generated = _generatedSessions
+            .where(
+              (session) =>
+                  _formatIsoDate(session.date) == date && session.time == time,
+            )
+            .firstOrNull;
+        return WorkoutScheduleItem(
+          id: 'server_${serverSchedule.id}',
+          date: date,
+          time: time,
+          title: serverSchedule.title,
+          targetMuscles: generated?.targetMuscles ?? 'Toàn thân',
+          durationMinutes: generated?.durationMinutes ?? _sessionMinutes,
+          status: ScheduleStatus.planned,
+          plannedExercises: serverSchedule.plannedExercises,
+          sourceType: 'AI',
+          proposalId: serverSchedule.proposalId,
+          proposalScope: serverSchedule.proposalScope ?? 'ROADMAP',
+        );
+      }).toList();
+      ref
+          .read(workoutScheduleProvider.notifier)
+          .replacePersonalizedSchedules(items);
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Đã lưu và áp dụng ${items.length} buổi tập từ ${_formatDateVi(_startDate)} đến ${_formatDateVi(_endDate)}!',
+          ),
+          action: SnackBarAction(
+            label: 'Xem lịch',
+            onPressed: () => context.push('/workout/schedule'),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error is WorkoutPlanningException
+                ? error.message
+                : 'Không thể áp dụng toàn bộ lộ trình. Chưa có thay đổi nào được lưu.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isApplying = false);
+      }
     }
-
-    if (!mounted) return;
-    setState(() => _isApplying = false);
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Đã áp dụng ${_generatedSessions.length} buổi tập từ ${_formatDateVi(_startDate)} đến ${_formatDateVi(_endDate)}!',
-        ),
-        action: SnackBarAction(
-          label: 'Xem lịch',
-          onPressed: () => context.push('/workout/schedule'),
-        ),
-      ),
-    );
   }
 
   @override
@@ -672,20 +804,89 @@ class _AiPersonalizedScheduleScreenState
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
         children: [
+          if (_isLoadingProfile) ...[
+            const LinearProgressIndicator(minHeight: 2),
+            const SizedBox(height: 12),
+          ],
           const AiPersonalizationBanner(
             message:
                 'Bật cá nhân hoá AI để hệ thống đọc thể trạng, thiết bị và tối ưu lịch tập chính xác hơn.',
           ),
+
+          _sectionLabel('THÔNG TIN CÁ NHÂN HOÁ ĐÃ LƯU'),
+          const SizedBox(height: 8),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    key: const ValueKey('personalization-nickname'),
+                    controller: _nicknameController,
+                    maxLength: 120,
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(
+                      labelText: 'Tên AI dùng để xưng hô',
+                      prefixIcon: Icon(Icons.person_outline_rounded),
+                      helperText:
+                          'Tên này được lưu trong hồ sơ, không gửi cho mô hình AI.',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _ProfileValueBox(
+                          label: 'Cân nặng hiện tại',
+                          value: '${profile.weightKg} kg',
+                          icon: Icons.monitor_weight_outlined,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          key: const ValueKey('personalization-target-weight'),
+                          controller: _targetWeightController,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          inputFormatters: [
+                            FilteringTextInputFormatter.allow(
+                              RegExp(r'[0-9,.]'),
+                            ),
+                          ],
+                          decoration: const InputDecoration(
+                            labelText: 'Cân nặng mục tiêu',
+                            suffixText: 'kg',
+                            prefixIcon: Icon(Icons.flag_outlined),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'Mục tiêu, cường độ, số buổi, thời lượng và số tuần có thể thay đổi ngay bên dưới.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textSecondary,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
 
           // Intro Header Card
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               gradient: LinearGradient(
-                colors: [
-                  AppColors.aiVioletSoft,
-                  AppColors.surface,
-                ],
+                colors: [AppColors.aiVioletSoft, AppColors.surface],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
@@ -863,34 +1064,29 @@ class _AiPersonalizedScheduleScreenState
                     ],
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: _weekOptions.map((weeks) {
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _visibleWeekOptions.map((weeks) {
                       final selected = _durationWeeks == weeks;
-                      return Expanded(
-                        child: Padding(
-                          padding: EdgeInsets.only(
-                            right: weeks == _weekOptions.last ? 0 : 8,
-                          ),
-                          child: ChoiceChip(
-                            label: Center(child: Text('$weeks tuần')),
-                            selected: selected,
-                            selectedColor: AppColors.aiVioletSoft,
-                            side: BorderSide(
-                              color: selected
-                                  ? AppColors.aiViolet
-                                  : AppColors.border,
-                            ),
-                            labelStyle: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                              color: selected
-                                  ? AppColors.aiViolet
-                                  : AppColors.textPrimary,
-                            ),
-                            onSelected: (_) =>
-                                setState(() => _durationWeeks = weeks),
-                          ),
+                      return ChoiceChip(
+                        label: Text('$weeks tuần'),
+                        selected: selected,
+                        selectedColor: AppColors.aiVioletSoft,
+                        side: BorderSide(
+                          color: selected
+                              ? AppColors.aiViolet
+                              : AppColors.border,
                         ),
+                        labelStyle: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: selected
+                              ? AppColors.aiViolet
+                              : AppColors.textPrimary,
+                        ),
+                        onSelected: (_) =>
+                            setState(() => _durationWeeks = weeks),
                       );
                     }).toList(),
                   ),
@@ -976,34 +1172,29 @@ class _AiPersonalizedScheduleScreenState
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: _durationOptions.map((mins) {
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _visibleDurationOptions.map((mins) {
                       final selected = _sessionMinutes == mins;
-                      return Expanded(
-                        child: Padding(
-                          padding: EdgeInsets.only(
-                            right: mins == _durationOptions.last ? 0 : 8,
-                          ),
-                          child: ChoiceChip(
-                            label: Center(child: Text('$mins ph')),
-                            selected: selected,
-                            selectedColor: AppColors.primarySoft,
-                            side: BorderSide(
-                              color: selected
-                                  ? AppColors.primary
-                                  : AppColors.border,
-                            ),
-                            labelStyle: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                              color: selected
-                                  ? AppColors.primary
-                                  : AppColors.textPrimary,
-                            ),
-                            onSelected: (_) =>
-                                setState(() => _sessionMinutes = mins),
-                          ),
+                      return ChoiceChip(
+                        label: Text('$mins phút'),
+                        selected: selected,
+                        selectedColor: AppColors.primarySoft,
+                        side: BorderSide(
+                          color: selected
+                              ? AppColors.primary
+                              : AppColors.border,
                         ),
+                        labelStyle: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: selected
+                              ? AppColors.primary
+                              : AppColors.textPrimary,
+                        ),
+                        onSelected: (_) =>
+                            setState(() => _sessionMinutes = mins),
                       );
                     }).toList(),
                   ),
@@ -1012,6 +1203,35 @@ class _AiPersonalizedScheduleScreenState
             ),
           ),
           const SizedBox(height: 18),
+
+          OutlinedButton.icon(
+            key: const ValueKey('save-personalization-profile'),
+            onPressed: _isLoadingProfile || _isSavingProfile
+                ? null
+                : _savePersonalization,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(double.infinity, 50),
+              foregroundColor: AppColors.aiViolet,
+              side: const BorderSide(color: AppColors.aiViolet),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            icon: _isSavingProfile
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.save_outlined),
+            label: Text(
+              _isSavingProfile
+                  ? 'Đang lưu thông tin...'
+                  : 'Lưu thông tin cá nhân hoá',
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+          ),
+          const SizedBox(height: 10),
 
           // Generate CTA
           SizedBox(
@@ -1024,7 +1244,9 @@ class _AiPersonalizedScheduleScreenState
                   borderRadius: BorderRadius.circular(14),
                 ),
               ),
-              onPressed: _isGenerating ? null : _generateSchedule,
+              onPressed: _isGenerating || _isSavingProfile || _isLoadingProfile
+                  ? null
+                  : _generateSchedule,
               icon: _isGenerating
                   ? const SizedBox(
                       width: 18,
@@ -1193,7 +1415,9 @@ class _AiPersonalizedScheduleScreenState
                                       Expanded(
                                         child: Text(
                                           ex.name,
-                                          style: const TextStyle(fontSize: 12.5),
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                          ),
                                         ),
                                       ),
                                       Text(
@@ -1290,6 +1514,57 @@ class _AiPersonalizedScheduleScreenState
           color: selected ? AppColors.aiViolet : AppColors.textPrimary,
         ),
         onSelected: (_) => setState(() => _intensity = code),
+      ),
+    );
+  }
+}
+
+class _ProfileValueBox extends StatelessWidget {
+  const _ProfileValueBox({
+    required this.label,
+    required this.value,
+    required this.icon,
+  });
+
+  final String label;
+  final String value;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceNested,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: AppColors.aiViolet),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+                Text(
+                  value,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

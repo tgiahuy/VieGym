@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/dio_provider.dart';
 import '../domain/ai_models.dart';
+import '../domain/ai_personalization_models.dart';
 import '../domain/ai_plan_models.dart';
 
 final aiRepositoryProvider = Provider<AiRepository>((ref) {
@@ -32,6 +33,31 @@ class AiRepository {
     return _data(response.data)['mode'] == 'ENABLED';
   }
 
+  Future<AiPersonalizationCenterData> getPersonalizationCenter() async {
+    final responses = await Future.wait([
+      _dio.get<Map<String, dynamic>>('/api/v1/ai/personalization/status'),
+      _dio.get<Map<String, dynamic>>('/api/v1/ai/personalization/data-summary'),
+    ]);
+    final status = _data(responses[0].data);
+    final summary = _data(responses[1].data);
+    final completeness = <String, Map<String, dynamic>>{};
+    _map(status['completenessByPurpose']).forEach((key, value) {
+      completeness[key] = _map(value);
+    });
+    final features = <String, Map<String, dynamic>>{};
+    _map(summary['features']).forEach((key, value) {
+      features[key] = _map(value);
+    });
+    return AiPersonalizationCenterData(
+      enabled: summary['personalizationEnabled'] == true,
+      completenessByPurpose: completeness,
+      features: features,
+      deepLinks: _map(
+        summary['deepLinks'],
+      ).map((key, value) => MapEntry(key, '$value')),
+    );
+  }
+
   Future<AiConversationSummary> createConversation({
     required String title,
     required bool personalized,
@@ -55,6 +81,13 @@ class AiRepository {
     ).map(AiConversationSummary.fromJson).toList();
   }
 
+  Future<AiConversationDetail> getConversation(int conversationId) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/api/v1/ai/conversations/$conversationId',
+    );
+    return AiConversationDetail.fromJson(_data(response.data));
+  }
+
   Future<AiMessageExchange> sendMessage(
     int conversationId,
     String content,
@@ -64,10 +97,25 @@ class AiRepository {
       data: {'content': content},
     );
     final json = _data(response.data);
+    final rootPayload = _map(json['assistantPayload']);
     return AiMessageExchange(
       mode: '${json['mode'] ?? 'GENERAL_KNOWLEDGE'}',
       user: _message(_map(json['userMessage'])),
-      assistant: _message(_map(json['assistantMessage'])),
+      assistant: _message(
+        _map(json['assistantMessage']),
+        payload: rootPayload.isEmpty ? null : rootPayload,
+      ),
+    );
+  }
+
+  Future<void> linkMessageRecommendation({
+    required int conversationId,
+    required String messageId,
+    required int recommendationId,
+  }) async {
+    await _dio.put<void>(
+      '/api/v1/ai/conversations/$conversationId/messages/$messageId/recommendation',
+      data: {'recommendationId': recommendationId},
     );
   }
 
@@ -80,15 +128,11 @@ class AiRepository {
   }
 
   Future<List<AiRecommendation>> generateDailyRecommendations() async {
+    final date = DateTime.now().toUtc().toIso8601String().substring(0, 10);
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/v1/ai/recommendations/daily/generations',
       data: <String, dynamic>{},
-      options: Options(
-        headers: {
-          'Idempotency-Key':
-              'daily-${DateTime.now().toUtc().toIso8601String().substring(0, 10)}',
-        },
-      ),
+      options: Options(headers: {'Idempotency-Key': _newKey('daily-$date')}),
     );
     final data = _data(response.data);
     return _list(data['recommendations']).map(_recommendation).toList();
@@ -104,10 +148,26 @@ class AiRepository {
     );
   }
 
-  Future<void> dismiss(AiRecommendation recommendation) async {
+  Future<void> dismiss(
+    AiRecommendation recommendation, {
+    String? feedback,
+  }) async {
+    return dismissWithReason(recommendation, feedback: feedback);
+  }
+
+  Future<void> dismissWithReason(
+    AiRecommendation recommendation, {
+    String? reason,
+    String? feedback,
+  }) async {
     await _dio.post<void>(
       '/api/v1/ai/recommendations/${recommendation.id}/dismiss',
-      data: {'expectedVersion': recommendation.version},
+      data: {
+        'expectedVersion': recommendation.version,
+        if (reason != null && reason.isNotEmpty) 'reason': reason,
+        if (feedback != null && feedback.trim().isNotEmpty)
+          'feedback': feedback.trim(),
+      },
       options: Options(
         headers: {'Idempotency-Key': 'dismiss-${recommendation.id}'},
       ),
@@ -167,14 +227,42 @@ class AiRepository {
     required int recommendationId,
     required int version,
   }) async {
+    return applyEditedPlan(
+      recommendationId: recommendationId,
+      version: version,
+    );
+  }
+
+  Future<Map<String, dynamic>> applyEditedPlan({
+    required int recommendationId,
+    required int version,
+    Map<String, dynamic> editSummary = const {},
+  }) async {
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/v1/ai/recommendations/$recommendationId/apply',
-      data: {'expectedVersion': version},
+      data: {
+        'expectedVersion': version,
+        if (editSummary.isNotEmpty) 'editSummary': editSummary,
+      },
       options: Options(
         headers: {'Idempotency-Key': 'apply-$recommendationId-v$version'},
       ),
     );
     return _map(_data(response.data)['mutationResult']);
+  }
+
+  Future<void> dismissPlan({
+    required int recommendationId,
+    required int version,
+    String? reason,
+  }) async {
+    await _dio.post<void>(
+      '/api/v1/ai/recommendations/$recommendationId/dismiss',
+      data: {'expectedVersion': version, 'reason': ?reason},
+      options: Options(
+        headers: {'Idempotency-Key': 'dismiss-$recommendationId-v$version'},
+      ),
+    );
   }
 
   static final Random _random = Random();
@@ -186,14 +274,19 @@ class AiRepository {
   static String _date(DateTime date) =>
       '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
 
-  static AiChatMessage _message(Map<String, dynamic> json) {
-    return AiChatMessage(
-      id: '${json['id']}',
-      sender: json['role'] == 'USER'
-          ? AiMessageSender.user
-          : AiMessageSender.assistant,
-      text: '${json['content'] ?? ''}',
-    );
+  static AiChatMessage _message(
+    Map<String, dynamic> json, {
+    Map<String, dynamic>? payload,
+  }) {
+    final embeddedPayload = _map(json['assistantPayload']);
+    final effectivePayload =
+        payload ?? (embeddedPayload.isEmpty ? null : embeddedPayload);
+    final message = AiChatMessage.fromJson(json);
+    return effectivePayload == null
+        ? message
+        : message.copyWith(
+            assistantPayload: AiAssistantPayload.fromJson(effectivePayload),
+          );
   }
 
   static AiRecommendation _recommendation(Map<String, dynamic> json) {
@@ -210,7 +303,8 @@ class AiRepository {
       description: '${json['content'] ?? ''}',
       reason: '${json['reason'] ?? ''}',
       actionType: switch (action) {
-        'ADD_MEAL_ENTRY_PROPOSAL' => RecommendationActionType.adjustNutrition,
+        'ADD_MEAL_ENTRY_PROPOSAL' || 'UPDATE_NUTRITION_TARGET_PROPOSAL' =>
+          RecommendationActionType.adjustNutrition,
         'CREATE_WORKOUT_SCHEDULE_PROPOSAL' =>
           RecommendationActionType.applySchedule,
         _ => RecommendationActionType.viewRecovery,

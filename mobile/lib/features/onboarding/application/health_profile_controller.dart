@@ -19,9 +19,7 @@ class HealthProfileController extends Notifier<HealthProfile> {
     if (draft == null) return null;
     state = draft.profile;
     if (draft.equipmentIds.isNotEmpty) {
-      ref
-          .read(userEquipmentProvider.notifier)
-          .applyPreset(draft.equipmentIds);
+      ref.read(userEquipmentProvider.notifier).applyPreset(draft.equipmentIds);
     }
     if (draft.equipmentCompleted) {
       ref.read(equipmentOnboardingCompletedProvider.notifier).complete();
@@ -110,10 +108,11 @@ class HealthProfileController extends Notifier<HealthProfile> {
   }) {
     state = state.copyWith(
       weightKg: weightKg.round(),
-      serverBmi: serverBmi ??
+      serverBmi:
+          serverBmi ??
           (state.heightCm > 0
               ? (weightKg.toDouble() /
-                  ((state.heightCm / 100) * (state.heightCm / 100)))
+                    ((state.heightCm / 100) * (state.heightCm / 100)))
               : null),
       serverBmr: serverBmr,
       serverTdee: serverTdee,
@@ -161,6 +160,7 @@ class HealthProfileController extends Notifier<HealthProfile> {
     TrainingExperience? experience,
     int? workoutDaysPerWeek,
     int? sessionDurationMinutes,
+    int? roadmapWeeks,
     bool? isCompleted,
     double? serverBmi,
     int? serverBmr,
@@ -183,6 +183,7 @@ class HealthProfileController extends Notifier<HealthProfile> {
       experience: experience,
       workoutDaysPerWeek: workoutDaysPerWeek,
       sessionDurationMinutes: sessionDurationMinutes,
+      roadmapWeeks: roadmapWeeks,
       isCompleted: isCompleted,
       serverBmi: serverBmi,
       serverBmr: serverBmr,
@@ -198,10 +199,7 @@ class HealthProfileController extends Notifier<HealthProfile> {
     try {
       final remote = await _repo.getProfile();
       if (remote != null) {
-        state = remote.copyWith(
-          nickname: state.nickname.isNotEmpty ? state.nickname : '',
-          isCompleted: true,
-        );
+        state = remote.copyWith(isCompleted: true);
         return true;
       }
       return false;
@@ -212,26 +210,12 @@ class HealthProfileController extends Notifier<HealthProfile> {
 
   Future<void> submitInitialProfile() async {
     final created = await _repo.createProfile(state);
-    state = created.copyWith(
-      nickname: state.nickname.isNotEmpty ? state.nickname : created.nickname,
-      targetWeightKg: state.targetWeightKg,
-      workoutDaysPerWeek: state.workoutDaysPerWeek,
-      sessionDurationMinutes: state.sessionDurationMinutes,
-      roadmapWeeks: state.roadmapWeeks,
-      isCompleted: true,
-    );
+    state = created.copyWith(isCompleted: true);
   }
 
   Future<void> saveEditedProfile() async {
     final updated = await _repo.updateProfile(state);
-    state = updated.copyWith(
-      nickname: state.nickname.isNotEmpty ? state.nickname : updated.nickname,
-      targetWeightKg: state.targetWeightKg,
-      workoutDaysPerWeek: state.workoutDaysPerWeek,
-      sessionDurationMinutes: state.sessionDurationMinutes,
-      roadmapWeeks: state.roadmapWeeks,
-      isCompleted: true,
-    );
+    state = updated.copyWith(isCompleted: true);
   }
 }
 
@@ -280,13 +264,10 @@ class EquipmentOnboardingNotifier extends Notifier<bool> {
   void reset() => state = false;
 
   Future<void> saveAndComplete(Set<String> selectedIds) async {
-    try {
-      await ref
-          .read(healthProfileRepositoryProvider)
-          .saveEquipmentPreferences(selectedIds);
-    } finally {
-      state = true;
-    }
+    await ref
+        .read(healthProfileRepositoryProvider)
+        .saveEquipmentPreferences(selectedIds);
+    state = true;
   }
 }
 

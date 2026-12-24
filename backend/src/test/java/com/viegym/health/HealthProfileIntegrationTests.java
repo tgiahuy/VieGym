@@ -77,6 +77,11 @@ class HealthProfileIntegrationTests {
                 .andExpect(jsonPath("$.data.nutritionTarget.proteinG").value(140.4))
                 .andExpect(jsonPath("$.data.nutritionTarget.carbsG").value(393.96))
                 .andExpect(jsonPath("$.data.nutritionTarget.fatG").value(79.17))
+                .andExpect(jsonPath("$.data.profile.nickname").value("Huy"))
+                .andExpect(jsonPath("$.data.profile.targetWeightKg").value(75.0))
+                .andExpect(jsonPath("$.data.profile.workoutDaysPerWeek").value(5))
+                .andExpect(jsonPath("$.data.profile.sessionDurationMinutes").value(75))
+                .andExpect(jsonPath("$.data.profile.roadmapWeeks").value(12))
                 .andExpect(jsonPath("$.data.incompleteReason").value((Object) null));
 
         assertCounts(session.userId(), 1, 1, 1);
@@ -86,6 +91,12 @@ class HealthProfileIntegrationTests {
                                 LocalDate.class,
                                 session.userId()))
                 .isEqualTo(LocalDate.now(ZoneId.of("Asia/Ho_Chi_Minh")));
+        assertThat(
+                        jdbc.queryForObject(
+                                "select display_name from user_profiles where user_id = ?",
+                                String.class,
+                                session.userId()))
+                .isEqualTo("Huy");
     }
 
     @Test
@@ -214,6 +225,11 @@ class HealthProfileIntegrationTests {
                 .andExpect(jsonPath("$.data.calculationStatus").value("COMPLETE"))
                 .andExpect(jsonPath("$.data.profile.dateOfBirth").value("1998-05-20"))
                 .andExpect(jsonPath("$.data.profile.currentWeightKg").value(70.2))
+                .andExpect(jsonPath("$.data.profile.nickname").value("Huy"))
+                .andExpect(jsonPath("$.data.profile.targetWeightKg").value(75.0))
+                .andExpect(jsonPath("$.data.profile.workoutDaysPerWeek").value(5))
+                .andExpect(jsonPath("$.data.profile.sessionDurationMinutes").value(75))
+                .andExpect(jsonPath("$.data.profile.roadmapWeeks").value(12))
                 .andExpect(jsonPath("$.data.metrics.bmi").value(23.59))
                 .andExpect(jsonPath("$.data.nutritionTarget.caloriesKcal").value(2849.95));
     }
@@ -275,7 +291,12 @@ class HealthProfileIntegrationTests {
                  "currentWeightKg":70.2,
                  "activityLevel":"MODERATE",
                  "fitnessGoal":"GAIN_MUSCLE",
-                 "trainingExperience":"INTERMEDIATE"
+                 "trainingExperience":"INTERMEDIATE",
+                 "nickname":"Huy",
+                 "targetWeightKg":75.0,
+                 "workoutDaysPerWeek":5,
+                 "sessionDurationMinutes":75,
+                 "roadmapWeeks":12
                }
                """;
     }

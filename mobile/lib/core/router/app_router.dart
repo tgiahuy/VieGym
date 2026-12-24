@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../features/ai/presentation/ai_coach_chat_screen.dart';
 import '../../features/ai/presentation/ai_consent_screen.dart';
 import '../../features/ai/presentation/ai_conversation_history_screen.dart';
+import '../../features/ai/presentation/ai_personalization_center_screen.dart';
 import '../../features/ai/presentation/ai_personalized_schedule_screen.dart';
 import '../../features/ai/presentation/ai_tab_screen.dart';
 import '../../features/auth/domain/auth_state.dart';
@@ -31,6 +32,7 @@ import '../../features/profile/presentation/edit_profile_screen.dart';
 import '../../features/profile/presentation/equipment_preference_screen.dart';
 import '../../features/profile/presentation/health_profile_edit_screen.dart';
 import '../../features/profile/presentation/personal_records_screen.dart';
+import '../../features/profile/presentation/personalized_schedule_archive_screen.dart';
 import '../../features/profile/presentation/profile_screen.dart';
 import '../../features/profile/presentation/progress_screen.dart';
 import '../../features/profile/presentation/settings_screen.dart';
@@ -406,6 +408,16 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => const SettingsScreen(),
       ),
       GoRoute(
+        path: '/profile/settings/personalized-schedules',
+        name: 'personalized-schedule-archive',
+        builder: (context, state) => const PersonalizedScheduleArchiveScreen(),
+      ),
+      GoRoute(
+        path: '/profile/settings/ai-personalization',
+        name: 'ai-personalization-center',
+        builder: (context, state) => const AiPersonalizationCenterScreen(),
+      ),
+      GoRoute(
         path: '/profile/security',
         name: 'profile-security',
         builder: (context, state) => const AccountSecurityScreen(),
@@ -426,6 +438,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/ai/history',
         name: 'ai-history',
         builder: (context, state) => const AiConversationHistoryScreen(),
+      ),
+      GoRoute(
+        path: '/ai/history/:id',
+        name: 'ai-history-detail',
+        builder: (context, state) => AiConversationDetailScreen(
+          conversationId: int.parse(state.pathParameters['id']!),
+        ),
       ),
       GoRoute(
         path: '/ai/personalized-schedule',

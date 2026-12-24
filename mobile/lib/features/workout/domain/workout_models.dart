@@ -68,6 +68,7 @@ class SessionExercise {
     required this.targetSets,
     required this.targetReps,
     required this.weightKg,
+    this.serverExerciseId,
     this.thumbnailUrl,
   });
 
@@ -78,6 +79,7 @@ class SessionExercise {
   final int targetSets;
   final int targetReps;
   final double weightKg;
+  final int? serverExerciseId;
   final String? thumbnailUrl;
 
   SessionExercise copyWith({
@@ -88,6 +90,7 @@ class SessionExercise {
     int? targetSets,
     int? targetReps,
     double? weightKg,
+    int? serverExerciseId,
     String? thumbnailUrl,
   }) {
     return SessionExercise(
@@ -98,6 +101,7 @@ class SessionExercise {
       targetSets: targetSets ?? this.targetSets,
       targetReps: targetReps ?? this.targetReps,
       weightKg: weightKg ?? this.weightKg,
+      serverExerciseId: serverExerciseId ?? this.serverExerciseId,
       thumbnailUrl: thumbnailUrl ?? this.thumbnailUrl,
     );
   }
@@ -244,11 +248,13 @@ class PlannedExercisePreview {
     required this.name,
     required this.setsReps,
     this.primaryMuscle,
+    this.serverExerciseId,
   });
 
   final String name;
   final String setsReps;
   final String? primaryMuscle;
+  final int? serverExerciseId;
 }
 
 class WorkoutScheduleItem {
@@ -261,6 +267,9 @@ class WorkoutScheduleItem {
     required this.durationMinutes,
     this.status = ScheduleStatus.planned,
     this.plannedExercises = const [],
+    this.sourceType = 'MANUAL',
+    this.proposalId,
+    this.proposalScope,
   });
 
   final String id;
@@ -271,6 +280,9 @@ class WorkoutScheduleItem {
   final int durationMinutes;
   final ScheduleStatus status;
   final List<PlannedExercisePreview> plannedExercises;
+  final String sourceType;
+  final int? proposalId;
+  final String? proposalScope;
 
   WorkoutScheduleItem copyWith({
     String? id,
@@ -281,6 +293,9 @@ class WorkoutScheduleItem {
     int? durationMinutes,
     ScheduleStatus? status,
     List<PlannedExercisePreview>? plannedExercises,
+    String? sourceType,
+    int? proposalId,
+    String? proposalScope,
   }) {
     return WorkoutScheduleItem(
       id: id ?? this.id,
@@ -291,6 +306,9 @@ class WorkoutScheduleItem {
       durationMinutes: durationMinutes ?? this.durationMinutes,
       status: status ?? this.status,
       plannedExercises: plannedExercises ?? this.plannedExercises,
+      sourceType: sourceType ?? this.sourceType,
+      proposalId: proposalId ?? this.proposalId,
+      proposalScope: proposalScope ?? this.proposalScope,
     );
   }
 }

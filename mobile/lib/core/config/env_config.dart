@@ -41,6 +41,13 @@ class EnvConfig {
 
   /// Whether to enable verbose Dio request/response logging.
   static bool get isDebugLogging => environment != 'prod';
+
+  /// Enables the daily physical-readiness check-in before AI workout creation.
+  /// Kept off by default until the backend rollout flag is enabled as well.
+  static const bool aiReadinessEnabled = bool.fromEnvironment(
+    'AI_READINESS_ENABLED',
+    defaultValue: false,
+  );
 }
 
 /// Riverpod provider exposing [EnvConfig] into the DI graph.

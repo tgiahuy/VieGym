@@ -5,6 +5,7 @@ import com.viegym.common.api.PageResponse;
 import com.viegym.common.error.ApiErrorCode;
 import com.viegym.common.error.ApiException;
 import com.viegym.common.error.ApiValidationException;
+import com.viegym.workout.planning.api.ScheduleExercisePlan;
 import com.viegym.workout.schedule.api.WorkoutScheduleExerciseResponse;
 import com.viegym.workout.schedule.api.WorkoutScheduleRequest;
 import com.viegym.workout.schedule.api.WorkoutScheduleResponse;
@@ -16,7 +17,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -66,6 +69,8 @@ public class WorkoutScheduleService {
         String sql =
                 "select s.id, s.workout_program_id, s.workout_day_id, s.scheduled_date,"
                         + " s.scheduled_time, s.title, s.status, s.cancel_reason, s.completed_at,"
+                        + " s.source_type, s.source_id, s.proposal_id,"
+                        + " (select p.scope from workout_schedule_proposals p where p.id = s.proposal_id) as proposal_scope,"
                         + " (select ws.id from workout_sessions ws where ws.workout_schedule_id = s.id"
                         + " and ws.status in ('IN_PROGRESS', 'PAUSED') limit 1) as active_session_id"
                         + " from workout_schedules s "
@@ -130,6 +135,8 @@ public class WorkoutScheduleService {
         String sql =
                 "select s.id, s.workout_program_id, s.workout_day_id, s.scheduled_date,"
                         + " s.scheduled_time, s.title, s.status, s.cancel_reason, s.completed_at,"
+                        + " s.source_type, s.source_id, s.proposal_id,"
+                        + " (select p.scope from workout_schedule_proposals p where p.id = s.proposal_id) as proposal_scope,"
                         + " (select ws.id from workout_sessions ws where ws.workout_schedule_id = s.id"
                         + " and ws.status in ('IN_PROGRESS', 'PAUSED') limit 1) as active_session_id"
                         + " from workout_schedules s where s.id = ? and s.user_id = ?";
@@ -156,6 +163,10 @@ public class WorkoutScheduleService {
                         : null,
                 rs.getString("title"),
                 rs.getString("status"),
+                rs.getString("source_type"),
+                rs.getObject("source_id", Long.class),
+                rs.getObject("proposal_id", Long.class),
+                rs.getString("proposal_scope"),
                 rs.getString("cancel_reason"),
                 toOffsetDateTime(rs.getTimestamp("completed_at")),
                 rs.getObject("active_session_id", Long.class),
@@ -227,6 +238,45 @@ public class WorkoutScheduleService {
     }
 
     @Transactional
+    public WorkoutScheduleResponse replaceScheduleExercises(
+            Long userId, Long scheduleId, List<ScheduleExercisePlan> exercises) {
+        WorkoutScheduleResponse current = getSchedule(userId, scheduleId);
+        if (!"PLANNED".equals(current.status())) {
+            throw new ApiException(
+                    ApiErrorCode.SCHEDULE_NO_LONGER_PLANNED,
+                    "Only planned workout schedules can be updated");
+        }
+        validateScheduleExercises(exercises);
+
+        jdbc.update(
+                "delete from workout_schedule_exercises where workout_schedule_id = ?", scheduleId);
+        for (ScheduleExercisePlan exercise : exercises) {
+            int inserted =
+                    jdbc.update(
+                            "insert into workout_schedule_exercises (workout_schedule_id, exercise_id, exercise_name_snapshot, sort_order, target_sets, target_reps_min, target_reps_max, target_duration_seconds, rest_seconds, note) select ?, e.id, e.name, ?, ?, ?, ?, ?, ?, ? from exercises e where e.id = ?",
+                            scheduleId,
+                            exercise.sortOrder(),
+                            exercise.targetSets(),
+                            exercise.targetRepsMin(),
+                            exercise.targetRepsMax(),
+                            exercise.targetDurationSeconds(),
+                            exercise.restSeconds() == null ? 60 : exercise.restSeconds(),
+                            exercise.note(),
+                            exercise.exerciseId());
+            if (inserted != 1) {
+                throw new ApiException(
+                        ApiErrorCode.RESOURCE_NOT_FOUND,
+                        "Exercise " + exercise.exerciseId() + " not found");
+            }
+        }
+        jdbc.update(
+                "update workout_schedules set updated_at = now() where id = ? and user_id = ?",
+                scheduleId,
+                userId);
+        return getSchedule(userId, scheduleId);
+    }
+
+    @Transactional
     public void cancelSchedule(Long userId, Long scheduleId, String cancelReason) {
         WorkoutScheduleResponse current = getSchedule(userId, scheduleId);
         if (!"PLANNED".equals(current.status())) {
@@ -255,6 +305,41 @@ public class WorkoutScheduleService {
                     List.of(
                             new FieldViolation(
                                     "scheduledDate", "REQUIRED", "Scheduled date is required")));
+        }
+    }
+
+    private void validateScheduleExercises(List<ScheduleExercisePlan> exercises) {
+        if (exercises == null || exercises.isEmpty()) {
+            throw new ApiValidationException(
+                    List.of(
+                            new FieldViolation(
+                                    "exercises", "REQUIRED", "At least one exercise is required")));
+        }
+        if (exercises.size() > 100) {
+            throw new ApiValidationException(
+                    List.of(
+                            new FieldViolation(
+                                    "exercises",
+                                    "INVALID_SIZE",
+                                    "At most 100 exercises are allowed")));
+        }
+        Set<Integer> orders = new HashSet<>();
+        for (int index = 0; index < exercises.size(); index++) {
+            ScheduleExercisePlan exercise = exercises.get(index);
+            if (exercise == null
+                    || exercise.exerciseId() == null
+                    || exercise.sortOrder() == null
+                    || exercise.sortOrder() < 1
+                    || !orders.add(exercise.sortOrder())
+                    || exercise.targetSets() == null
+                    || exercise.targetSets() < 1) {
+                throw new ApiValidationException(
+                        List.of(
+                                new FieldViolation(
+                                        "exercises[" + index + "]",
+                                        "INVALID",
+                                        "Exercise id, unique sort order and positive target sets are required")));
+            }
         }
     }
 

@@ -89,6 +89,7 @@ public class HealthProfileService {
                                     "dateOfBirth must not be in the future")));
         }
         OffsetDateTime now = OffsetDateTime.now(clock);
+        updateNickname(userProfile, request.nickname(), now);
         HealthCalculationResult result =
                 calculator.calculate(
                         new HealthCalculationInput(
@@ -108,9 +109,13 @@ public class HealthProfileService {
                                 request.normalizedCalculationSex(),
                                 request.heightCm(),
                                 request.currentWeightKg(),
+                                request.normalizedTargetWeightKg(),
                                 request.activityLevel(),
                                 request.fitnessGoal(),
                                 request.trainingExperience(),
+                                request.normalizedWorkoutDaysPerWeek(),
+                                request.normalizedSessionDurationMinutes(),
+                                request.normalizedRoadmapWeeks(),
                                 result,
                                 now));
         if (result.complete()) {
@@ -118,7 +123,7 @@ public class HealthProfileService {
                     new NutritionTarget(user, profile, result.nutritionTarget(), now));
         }
         weightLogs.save(new WeightLog(user, calculationDate, request.currentWeightKg(), now));
-        return response(request, result, now);
+        return response(profile, userProfile.displayName(), result, now);
     }
 
     @Transactional(readOnly = true)
@@ -132,6 +137,14 @@ public class HealthProfileService {
                                                 ApiErrorCode.RESOURCE_NOT_FOUND,
                                                 "Health profile not found"));
         NutritionTarget target = nutritionTargets.findByUserId(userId).orElse(null);
+        UserProfile userProfile =
+                userProfiles
+                        .findByUserId(userId)
+                        .orElseThrow(
+                                () ->
+                                        new ApiException(
+                                                ApiErrorCode.RESOURCE_NOT_FOUND,
+                                                "User profile not found"));
         boolean isComplete = profile.bmrKcal() != null;
         HealthIncompleteReason incompleteReason = null;
         if (!isComplete) {
@@ -153,7 +166,12 @@ public class HealthProfileService {
                         profile.fitnessGoal(),
                         profile.trainingExperience(),
                         profile.calculationVersion(),
-                        profile.calculatedAt()),
+                        profile.calculatedAt(),
+                        userProfile.displayName(),
+                        profile.targetWeightKg(),
+                        profile.workoutDaysPerWeek(),
+                        profile.sessionDurationMinutes(),
+                        profile.roadmapWeeks()),
                 isComplete ? "COMPLETE" : "INCOMPLETE",
                 new HealthProfileResponse.Metrics(
                         profile.bmi(), profile.bmrKcal(), profile.tdeeKcal()),
@@ -197,6 +215,7 @@ public class HealthProfileService {
                                     "dateOfBirth must not be in the future")));
         }
         OffsetDateTime now = OffsetDateTime.now(clock);
+        updateNickname(userProfile, request.nickname(), now);
         HealthCalculationResult result =
                 calculator.calculate(
                         new HealthCalculationInput(
@@ -215,6 +234,16 @@ public class HealthProfileService {
                 request.activityLevel(),
                 request.fitnessGoal(),
                 request.trainingExperience(),
+                request.targetWeightKg() == null
+                        ? profile.targetWeightKg()
+                        : request.targetWeightKg(),
+                request.workoutDaysPerWeek() == null
+                        ? profile.workoutDaysPerWeek()
+                        : request.workoutDaysPerWeek(),
+                request.sessionDurationMinutes() == null
+                        ? profile.sessionDurationMinutes()
+                        : request.sessionDurationMinutes(),
+                request.roadmapWeeks() == null ? profile.roadmapWeeks() : request.roadmapWeeks(),
                 result,
                 now);
         if (result.complete()) {
@@ -244,7 +273,12 @@ public class HealthProfileService {
                         profile.fitnessGoal(),
                         profile.trainingExperience(),
                         HealthCalculator.VERSION,
-                        now),
+                        now,
+                        userProfile.displayName(),
+                        profile.targetWeightKg(),
+                        profile.workoutDaysPerWeek(),
+                        profile.sessionDurationMinutes(),
+                        profile.roadmapWeeks()),
                 result.complete() ? "COMPLETE" : "INCOMPLETE",
                 new HealthProfileResponse.Metrics(
                         result.bmi(), result.bmrKcal(), result.tdeeKcal()),
@@ -259,22 +293,28 @@ public class HealthProfileService {
     }
 
     private HealthProfileResponse response(
-            CreateHealthProfileRequest request,
+            HealthProfile profile,
+            String nickname,
             HealthCalculationResult result,
             OffsetDateTime calculatedAt) {
         NutritionTargetValues target = result.nutritionTarget();
         return new HealthProfileResponse(
                 new HealthProfileResponse.Profile(
-                        request.dateOfBirth(),
-                        request.gender(),
-                        request.normalizedCalculationSex(),
-                        request.heightCm(),
-                        request.currentWeightKg(),
-                        request.activityLevel(),
-                        request.fitnessGoal(),
-                        request.trainingExperience(),
+                        profile.dateOfBirth(),
+                        profile.gender(),
+                        profile.calculationSex(),
+                        profile.heightCm(),
+                        profile.currentWeightKg(),
+                        profile.activityLevel(),
+                        profile.fitnessGoal(),
+                        profile.trainingExperience(),
                         HealthCalculator.VERSION,
-                        calculatedAt),
+                        calculatedAt,
+                        nickname,
+                        profile.targetWeightKg(),
+                        profile.workoutDaysPerWeek(),
+                        profile.sessionDurationMinutes(),
+                        profile.roadmapWeeks()),
                 result.complete() ? "COMPLETE" : "INCOMPLETE",
                 new HealthProfileResponse.Metrics(
                         result.bmi(), result.bmrKcal(), result.tdeeKcal()),
@@ -286,5 +326,10 @@ public class HealthProfileService {
                                 target.carbsG(),
                                 target.fatG()),
                 result.incompleteReason());
+    }
+
+    private void updateNickname(UserProfile userProfile, String nickname, OffsetDateTime now) {
+        if (nickname == null || nickname.trim().isEmpty()) return;
+        userProfile.update(nickname.trim(), userProfile.timezone(), userProfile.locale(), now);
     }
 }

@@ -67,10 +67,12 @@ public class WorkoutHistoryService {
 
         String sql =
                 "select wl.id, wl.workout_session_id, wl.workout_schedule_id, wl.title_snapshot,"
-                        + " wl.started_at, wl.completed_at, wl.duration_seconds, wl.total_volume_kg,"
+                        + " s.scheduled_date as workout_date, wl.started_at, wl.completed_at,"
+                        + " wl.duration_seconds, wl.total_volume_kg,"
                         + " (select count(*) from workout_exercise_logs wel where wel.workout_log_id ="
                         + " wl.id) as total_exercises, (select count(*) from personal_records pr where"
-                        + " pr.workout_log_id = wl.id) as pr_count from workout_logs wl "
+                        + " pr.workout_log_id = wl.id) as pr_count from workout_logs wl join"
+                        + " workout_schedules s on s.id = wl.workout_schedule_id "
                         + where
                         + " order by wl.completed_at desc limit ? offset ?";
 
@@ -87,13 +89,37 @@ public class WorkoutHistoryService {
                                         rs.getLong("workout_session_id"),
                                         rs.getLong("workout_schedule_id"),
                                         rs.getString("title_snapshot"),
+                                        rs.getDate("workout_date").toLocalDate(),
                                         toOffsetDateTime(rs.getTimestamp("started_at")),
                                         toOffsetDateTime(rs.getTimestamp("completed_at")),
                                         rs.getInt("duration_seconds"),
                                         rs.getDouble("total_volume_kg"),
                                         rs.getInt("total_exercises"),
-                                        rs.getInt("pr_count")),
+                                        rs.getInt("pr_count"),
+                                        Collections.emptyList()),
                         dataParams.toArray());
+
+        Map<Long, List<WorkoutExerciseLogDto>> exerciseLogs =
+                loadExerciseLogs(list.stream().map(WorkoutLogSummaryDto::id).toList());
+        list =
+                list.stream()
+                        .map(
+                                log ->
+                                        new WorkoutLogSummaryDto(
+                                                log.id(),
+                                                log.workoutSessionId(),
+                                                log.workoutScheduleId(),
+                                                log.title(),
+                                                log.workoutDate(),
+                                                log.startedAt(),
+                                                log.completedAt(),
+                                                log.durationSeconds(),
+                                                log.totalVolumeKg(),
+                                                log.totalExercises(),
+                                                log.prCount(),
+                                                exerciseLogs.getOrDefault(
+                                                        log.id(), Collections.emptyList())))
+                        .toList();
 
         return PageResponse.from(new PageImpl<>(list, pageable, totalElements));
     }
@@ -201,10 +227,25 @@ public class WorkoutHistoryService {
     }
 
     private List<WorkoutExerciseLogDto> loadExerciseLogs(Long workoutLogId) {
+        return loadExerciseLogs(List.of(workoutLogId))
+                .getOrDefault(workoutLogId, Collections.emptyList());
+    }
+
+    private Map<Long, List<WorkoutExerciseLogDto>> loadExerciseLogs(List<Long> workoutLogIds) {
+        if (workoutLogIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        String logPlaceholders = String.join(",", Collections.nCopies(workoutLogIds.size(), "?"));
         String sql =
-                "select id, exercise_id, exercise_name_snapshot, sort_order, duration_seconds,"
-                        + " exercise_volume_kg, completed from workout_exercise_logs where"
-                        + " workout_log_id = ? order by sort_order asc";
+                "select id, workout_log_id, exercise_id, exercise_name_snapshot, sort_order, duration_seconds,"
+                        + " exercise_volume_kg, completed,"
+                        + " (select mg.name from exercise_muscle_groups emg join muscle_groups mg"
+                        + " on mg.id = emg.muscle_group_id where emg.exercise_id ="
+                        + " workout_exercise_logs.exercise_id and emg.role = 'PRIMARY' order by"
+                        + " mg.id limit 1) as primary_muscle from workout_exercise_logs where"
+                        + " workout_log_id in ("
+                        + logPlaceholders
+                        + ") order by workout_log_id, sort_order asc";
 
         List<ExerciseLogRow> rows =
                 jdbc.query(
@@ -212,16 +253,18 @@ public class WorkoutHistoryService {
                         (rs, row) ->
                                 new ExerciseLogRow(
                                         rs.getLong("id"),
+                                        rs.getLong("workout_log_id"),
                                         rs.getLong("exercise_id"),
                                         rs.getString("exercise_name_snapshot"),
+                                        rs.getString("primary_muscle"),
                                         rs.getInt("sort_order"),
                                         rs.getObject("duration_seconds", Integer.class),
                                         rs.getDouble("exercise_volume_kg"),
                                         rs.getBoolean("completed")),
-                        workoutLogId);
+                        workoutLogIds.toArray());
 
         if (rows.isEmpty()) {
-            return Collections.emptyList();
+            return Collections.emptyMap();
         }
 
         List<Long> exLogIds = rows.stream().map(ExerciseLogRow::id).toList();
@@ -254,19 +297,22 @@ public class WorkoutHistoryService {
                 },
                 exLogIds.toArray());
 
-        return rows.stream()
-                .map(
-                        r ->
-                                new WorkoutExerciseLogDto(
-                                        r.id(),
-                                        r.exerciseId(),
-                                        r.exerciseName(),
-                                        r.sortOrder(),
-                                        r.durationSeconds(),
-                                        r.exerciseVolumeKg(),
-                                        r.completed(),
-                                        setMap.getOrDefault(r.id(), Collections.emptyList())))
-                .toList();
+        Map<Long, List<WorkoutExerciseLogDto>> result = new HashMap<>();
+        for (ExerciseLogRow row : rows) {
+            result.computeIfAbsent(row.workoutLogId(), key -> new ArrayList<>())
+                    .add(
+                            new WorkoutExerciseLogDto(
+                                    row.id(),
+                                    row.exerciseId(),
+                                    row.exerciseName(),
+                                    row.primaryMuscle(),
+                                    row.sortOrder(),
+                                    row.durationSeconds(),
+                                    row.exerciseVolumeKg(),
+                                    row.completed(),
+                                    setMap.getOrDefault(row.id(), Collections.emptyList())));
+        }
+        return result;
     }
 
     private List<PersonalRecordDto> loadLogPrs(Long workoutLogId) {
@@ -310,8 +356,10 @@ public class WorkoutHistoryService {
 
     private record ExerciseLogRow(
             Long id,
+            Long workoutLogId,
             Long exerciseId,
             String exerciseName,
+            String primaryMuscle,
             int sortOrder,
             Integer durationSeconds,
             Double exerciseVolumeKg,

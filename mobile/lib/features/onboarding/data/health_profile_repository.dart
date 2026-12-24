@@ -74,6 +74,11 @@ class DioHealthProfileRepository implements HealthProfileRepository {
         'activityLevel': profile.activityLevel.toBackend(),
         'fitnessGoal': profile.goal.toBackend(),
         'trainingExperience': profile.experience.toBackend(),
+        'nickname': profile.nickname,
+        'targetWeightKg': profile.targetWeightKg.toDouble(),
+        'workoutDaysPerWeek': profile.workoutDaysPerWeek,
+        'sessionDurationMinutes': profile.sessionDurationMinutes,
+        'roadmapWeeks': profile.roadmapWeeks,
       };
 
       final response = await _dio.post<Map<String, dynamic>>(
@@ -81,8 +86,7 @@ class DioHealthProfileRepository implements HealthProfileRepository {
         data: payload,
       );
       final data = _extractData(response.data);
-      final parsed = _parseResponse(data);
-      return parsed.copyWith(nickname: profile.nickname);
+      return _parseResponse(data);
     } on DioException catch (e) {
       throw HealthProfileApiException.fromDio(e);
     }
@@ -100,6 +104,11 @@ class DioHealthProfileRepository implements HealthProfileRepository {
         'activityLevel': profile.activityLevel.toBackend(),
         'fitnessGoal': profile.goal.toBackend(),
         'trainingExperience': profile.experience.toBackend(),
+        'nickname': profile.nickname,
+        'targetWeightKg': profile.targetWeightKg.toDouble(),
+        'workoutDaysPerWeek': profile.workoutDaysPerWeek,
+        'sessionDurationMinutes': profile.sessionDurationMinutes,
+        'roadmapWeeks': profile.roadmapWeeks,
       };
 
       final response = await _dio.put<Map<String, dynamic>>(
@@ -107,12 +116,7 @@ class DioHealthProfileRepository implements HealthProfileRepository {
         data: payload,
       );
       final data = _extractData(response.data);
-      final parsed = _parseResponse(data);
-      return parsed.copyWith(
-        nickname: profile.nickname,
-        weightKg: profile.weightKg,
-        targetWeightKg: profile.targetWeightKg,
-      );
+      return _parseResponse(data);
     } on DioException catch (e) {
       throw HealthProfileApiException.fromDio(e);
     }
@@ -186,6 +190,8 @@ class DioHealthProfileRepository implements HealthProfileRepository {
     final age = dob != null ? (nowYear - dob.year) : 25;
     final height = (profileMap['heightCm'] as num?)?.toInt() ?? 170;
     final weight = (profileMap['currentWeightKg'] as num?)?.toInt() ?? 65;
+    final targetWeight =
+        (profileMap['targetWeightKg'] as num?)?.toInt() ?? weight;
 
     final gender = BiologicalGender.fromBackend(
       profileMap['gender'] as String?,
@@ -208,15 +214,21 @@ class DioHealthProfileRepository implements HealthProfileRepository {
     final fat = (targetMap['fatG'] as num?)?.toDouble();
 
     return HealthProfile(
+      nickname: '${profileMap['nickname'] ?? ''}',
       gender: gender,
       age: age,
       dateOfBirth: dob,
       heightCm: height,
       weightKg: weight,
-      targetWeightKg: weight,
+      targetWeightKg: targetWeight,
       goal: goal,
       activityLevel: activity,
       experience: experience,
+      workoutDaysPerWeek:
+          (profileMap['workoutDaysPerWeek'] as num?)?.toInt() ?? 4,
+      sessionDurationMinutes:
+          (profileMap['sessionDurationMinutes'] as num?)?.toInt() ?? 60,
+      roadmapWeeks: (profileMap['roadmapWeeks'] as num?)?.toInt() ?? 8,
       isCompleted: true,
       serverBmi: bmi,
       serverBmr: bmr,

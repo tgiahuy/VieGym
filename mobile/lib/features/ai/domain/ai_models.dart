@@ -79,11 +79,15 @@ class MealProposal extends AiProposal {
   const MealProposal({
     required super.id,
     required super.status,
+    required this.recommendationId,
+    required this.version,
     required this.mealName,
     required this.items,
     required this.reason,
   });
 
+  final int recommendationId;
+  final int version;
   final String mealName;
   final List<MealProposalItem> items;
   final String reason;
@@ -95,6 +99,8 @@ class MealProposal extends AiProposal {
     return MealProposal(
       id: id,
       status: status ?? this.status,
+      recommendationId: recommendationId,
+      version: version,
       mealName: mealName,
       items: items,
       reason: reason,
@@ -120,6 +126,8 @@ class WorkoutProposal extends AiProposal {
   const WorkoutProposal({
     required super.id,
     required super.status,
+    required this.recommendationId,
+    required this.version,
     required this.workoutTitle,
     required this.focusArea,
     required this.durationMinutes,
@@ -127,6 +135,8 @@ class WorkoutProposal extends AiProposal {
     required this.reason,
   });
 
+  final int recommendationId;
+  final int version;
   final String workoutTitle;
   final String focusArea;
   final int durationMinutes;
@@ -137,6 +147,8 @@ class WorkoutProposal extends AiProposal {
     return WorkoutProposal(
       id: id,
       status: status ?? this.status,
+      recommendationId: recommendationId,
+      version: version,
       workoutTitle: workoutTitle,
       focusArea: focusArea,
       durationMinutes: durationMinutes,
@@ -148,28 +160,170 @@ class WorkoutProposal extends AiProposal {
 
 enum AiMessageSender { user, assistant }
 
+class AiAssistantPayload {
+  const AiAssistantPayload({
+    required this.intent,
+    required this.safetyLevel,
+    required this.confidence,
+    this.assumptions = const [],
+    this.evidenceIds = const [],
+    this.followUpQuestions = const [],
+    this.proposal = const {},
+  });
+
+  factory AiAssistantPayload.fromJson(Map<String, dynamic> json) {
+    List<String> strings(Object? value) => value is List
+        ? value.whereType<Object>().map((item) => '$item').toList()
+        : const [];
+
+    return AiAssistantPayload(
+      intent: '${json['intent'] ?? 'GENERAL'}',
+      safetyLevel: '${json['safetyLevel'] ?? 'NORMAL'}',
+      confidence: '${json['confidence'] ?? 'LOW'}',
+      assumptions: strings(json['assumptions']),
+      evidenceIds: strings(json['evidenceIds']),
+      followUpQuestions: strings(json['followUpQuestions']).take(3).toList(),
+      proposal: json['proposal'] is Map<String, dynamic>
+          ? json['proposal'] as Map<String, dynamic>
+          : const {},
+    );
+  }
+
+  final String intent;
+  final String safetyLevel;
+  final String confidence;
+  final List<String> assumptions;
+  final List<String> evidenceIds;
+  final List<String> followUpQuestions;
+  final Map<String, dynamic> proposal;
+}
+
 class AiChatMessage {
   const AiChatMessage({
     required this.id,
     required this.sender,
     required this.text,
     this.proposal,
+    this.assistantPayload,
+    this.safetyLevel = 'NORMAL',
   });
+
+  factory AiChatMessage.fromJson(Map<String, dynamic> json) {
+    final rawPayload = json['assistantPayload'];
+    final payload = rawPayload is Map<String, dynamic>
+        ? AiAssistantPayload.fromJson(rawPayload)
+        : null;
+    return AiChatMessage(
+      id: '${json['id']}',
+      sender: json['role'] == 'USER'
+          ? AiMessageSender.user
+          : AiMessageSender.assistant,
+      text: '${json['content'] ?? ''}',
+      proposal: rawPayload is Map<String, dynamic>
+          ? _proposalFromRecommendation(rawPayload['recommendation'])
+          : null,
+      assistantPayload: payload,
+      safetyLevel: '${json['safetyLevel'] ?? 'NORMAL'}',
+    );
+  }
 
   final String id;
   final AiMessageSender sender;
   final String text;
   final AiProposal? proposal;
+  final AiAssistantPayload? assistantPayload;
+  final String safetyLevel;
 
-  AiChatMessage copyWith({AiProposal? proposal}) {
+  AiChatMessage copyWith({
+    AiProposal? proposal,
+    AiAssistantPayload? assistantPayload,
+  }) {
     return AiChatMessage(
       id: id,
       sender: sender,
       text: text,
       proposal: proposal ?? this.proposal,
+      assistantPayload: assistantPayload ?? this.assistantPayload,
+      safetyLevel: safetyLevel,
     );
   }
 }
+
+AiProposal? _proposalFromRecommendation(Object? value) {
+  if (value is! Map<String, dynamic>) return null;
+  final id = _proposalInt(value['id']);
+  if (id <= 0) return null;
+  final version = _proposalInt(value['version']);
+  final status = switch ('${value['status']}') {
+    'APPLIED' => ProposalStatus.applied,
+    'DISMISSED' || 'EXPIRED' => ProposalStatus.dismissed,
+    _ => ProposalStatus.pending,
+  };
+  final preview = value['actionPreview'] is Map<String, dynamic>
+      ? value['actionPreview'] as Map<String, dynamic>
+      : const <String, dynamic>{};
+  if ('${value['type']}' == 'NUTRITION') {
+    final entries = _proposalMaps(preview['entries']);
+    return MealProposal(
+      id: 'meal_$id',
+      status: status,
+      recommendationId: id,
+      version: version,
+      mealName: '${preview['dishName'] ?? value['title'] ?? ''}',
+      items: entries
+          .map(
+            (entry) => MealProposalItem(
+              name: '${entry['name'] ?? ''}',
+              serving:
+                  '${entry['servingMultiplier'] ?? 1} ${entry['servingUnit'] ?? 'phần'}',
+              calories: _proposalDouble(entry['calories']).round(),
+              protein: _proposalDouble(entry['protein']),
+            ),
+          )
+          .toList(),
+      reason: '${value['content'] ?? value['reason'] ?? ''}',
+    );
+  }
+  if ('${value['type']}' == 'WORKOUT') {
+    final exercises = _proposalMaps(preview['exercises']);
+    final focus = exercises
+        .map((exercise) => '${exercise['primaryMuscle'] ?? ''}')
+        .where((muscle) => muscle.isNotEmpty)
+        .toSet()
+        .join(' • ');
+    return WorkoutProposal(
+      id: 'workout_$id',
+      status: status,
+      recommendationId: id,
+      version: version,
+      workoutTitle: '${preview['title'] ?? value['title'] ?? ''}',
+      focusArea: focus.isEmpty ? 'Toàn thân' : focus,
+      durationMinutes: _proposalInt(preview['estimatedDurationMinutes']),
+      items: exercises
+          .map(
+            (exercise) => WorkoutProposalItem(
+              name: '${exercise['name'] ?? ''}',
+              targetMuscle: '${exercise['primaryMuscle'] ?? ''}',
+              setsReps:
+                  '${_proposalInt(exercise['targetSets'])} × ${_proposalInt(exercise['targetRepsMin'])}-${_proposalInt(exercise['targetRepsMax'])}',
+              restSeconds: _proposalInt(exercise['restSeconds']),
+            ),
+          )
+          .toList(),
+      reason: '${value['content'] ?? value['reason'] ?? ''}',
+    );
+  }
+  return null;
+}
+
+int _proposalInt(Object? value) =>
+    value is num ? value.toInt() : int.tryParse('$value') ?? 0;
+
+double _proposalDouble(Object? value) =>
+    value is num ? value.toDouble() : double.tryParse('$value') ?? 0;
+
+List<Map<String, dynamic>> _proposalMaps(Object? value) =>
+    value is List ? value.whereType<Map<String, dynamic>>().toList() : const [];
 
 enum RecommendationType {
   workout,
@@ -268,6 +422,35 @@ class AiConversationSummary {
   final DateTime? lastMessageAt;
 }
 
+class AiConversationDetail {
+  const AiConversationDetail({
+    required this.id,
+    required this.title,
+    required this.requestedMode,
+    required this.messages,
+  });
+
+  factory AiConversationDetail.fromJson(Map<String, dynamic> json) {
+    final rawMessages = json['messages'];
+    return AiConversationDetail(
+      id: (json['id'] as num).toInt(),
+      title: '${json['title'] ?? ''}',
+      requestedMode: '${json['requestedMode'] ?? 'GENERAL_KNOWLEDGE'}',
+      messages: rawMessages is List
+          ? rawMessages
+                .whereType<Map<String, dynamic>>()
+                .map(AiChatMessage.fromJson)
+                .toList()
+          : const [],
+    );
+  }
+
+  final int id;
+  final String title;
+  final String requestedMode;
+  final List<AiChatMessage> messages;
+}
+
 class AiMessageExchange {
   const AiMessageExchange({
     required this.mode,
@@ -289,6 +472,7 @@ class AiCoachState {
     this.effectiveMode = 'GENERAL_KNOWLEDGE',
     this.errorMessage,
     this.retryText,
+    this.applyingProposalId,
   });
 
   final List<AiChatMessage> messages;
@@ -300,6 +484,7 @@ class AiCoachState {
 
   /// Last user message that failed to reach the AI Coach; enables "Thử lại".
   final String? retryText;
+  final String? applyingProposalId;
 
   List<AiRecommendation> get activeRecommendations =>
       recommendations.where((r) => r.status == ProposalStatus.pending).toList();
@@ -316,6 +501,8 @@ class AiCoachState {
     bool clearError = false,
     String? retryText,
     bool clearRetry = false,
+    String? applyingProposalId,
+    bool clearApplyingProposal = false,
   }) {
     return AiCoachState(
       messages: messages ?? this.messages,
@@ -326,6 +513,9 @@ class AiCoachState {
       effectiveMode: effectiveMode ?? this.effectiveMode,
       errorMessage: clearError ? null : errorMessage ?? this.errorMessage,
       retryText: clearRetry ? null : retryText ?? this.retryText,
+      applyingProposalId: clearApplyingProposal
+          ? null
+          : applyingProposalId ?? this.applyingProposalId,
     );
   }
 }

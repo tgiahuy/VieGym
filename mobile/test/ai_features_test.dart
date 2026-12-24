@@ -53,6 +53,89 @@ void main() {
     expect(interceptor.requests.last.data, {'expectedVersion': 2});
   });
 
+  test(
+    'personalization center combines status and privacy-safe summary',
+    () async {
+      final interceptor = _QueueInterceptor([
+        {
+          'consent': {'mode': 'ENABLED'},
+          'completenessByPurpose': {
+            'WORKOUT_PLAN': {'status': 'PARTIAL', 'score': 80},
+          },
+        },
+        {
+          'personalizationEnabled': true,
+          'features': {
+            'healthProfile': {
+              'confidence': 'HIGH',
+              'freshness': 'FRESH',
+              'sampleSize': 1,
+            },
+          },
+          'deepLinks': {'healthProfile': '/profile/health'},
+        },
+      ]);
+      final repository = AiRepository(_dio(interceptor));
+
+      final center = await repository.getPersonalizationCenter();
+
+      expect(center.enabled, isTrue);
+      expect(center.completenessByPurpose['WORKOUT_PLAN']?['score'], 80);
+      expect(center.features['healthProfile']?['confidence'], 'HIGH');
+      expect(center.deepLinks['healthProfile'], '/profile/health');
+      expect(interceptor.requests.map((item) => item.path), [
+        '/api/v1/ai/personalization/status',
+        '/api/v1/ai/personalization/data-summary',
+      ]);
+    },
+  );
+
+  test('calorie target proposal maps to nutrition apply action', () async {
+    final interceptor = _QueueInterceptor([
+      {
+        'recommendations': [
+          {
+            'id': 777,
+            'type': 'NUTRITION',
+            'title': 'Điều chỉnh năng lượng',
+            'content': 'Tăng nhẹ mục tiêu.',
+            'reason': 'Xu hướng cân nặng.',
+            'status': 'PENDING',
+            'allowedAction': 'UPDATE_NUTRITION_TARGET_PROPOSAL',
+            'actionPreview': {
+              'currentCaloriesKcal': 2400,
+              'proposedCaloriesKcal': 2550,
+            },
+            'version': 0,
+          },
+        ],
+      },
+    ]);
+    final repository = AiRepository(_dio(interceptor));
+
+    final item = (await repository.getDailyRecommendations()).single;
+
+    expect(item.actionType, RecommendationActionType.adjustNutrition);
+    expect(item.metadata?['proposedCaloriesKcal'], 2550);
+  });
+
+  test('each daily generation uses a fresh idempotency key', () async {
+    final interceptor = _QueueInterceptor([
+      {'recommendations': <Map<String, dynamic>>[]},
+      {'recommendations': <Map<String, dynamic>>[]},
+    ]);
+    final repository = AiRepository(_dio(interceptor));
+
+    await repository.generateDailyRecommendations();
+    await repository.generateDailyRecommendations();
+
+    final first = '${interceptor.requests[0].headers['Idempotency-Key']}';
+    final second = '${interceptor.requests[1].headers['Idempotency-Key']}';
+    expect(first, startsWith('daily-'));
+    expect(second, startsWith('daily-'));
+    expect(second, isNot(first));
+  });
+
   test('chat response exposes effective general knowledge mode', () async {
     final interceptor = _QueueInterceptor([
       {
@@ -71,6 +154,105 @@ void main() {
     expect(exchange.mode, 'GENERAL_KNOWLEDGE');
     expect(exchange.assistant.sender, AiMessageSender.assistant);
     expect(exchange.assistant.text, 'Chào bạn');
+  });
+
+  test('chat response parses optional structured assistant payload', () async {
+    final interceptor = _QueueInterceptor([
+      {
+        'mode': 'PERSONALIZED',
+        'userMessage': {'id': 1, 'role': 'USER', 'content': 'Nên tập gì?'},
+        'assistantMessage': {
+          'id': 2,
+          'role': 'ASSISTANT',
+          'content': 'Bạn hãy check-in trước nhé.',
+        },
+        'assistantPayload': {
+          'intent': 'WORKOUT',
+          'safetyLevel': 'CAUTION',
+          'confidence': 'LOW',
+          'evidenceIds': ['WORKOUT_INTENT', 'READINESS_REQUIRED'],
+          'followUpQuestions': [
+            'Bạn ngủ được bao lâu?',
+            'Mức năng lượng hôm nay?',
+            'Bạn có đau ở đâu không?',
+            'Câu thứ tư không được giữ',
+          ],
+          'proposal': {'allowedAction': 'NONE'},
+        },
+      },
+    ]);
+    final repository = AiRepository(_dio(interceptor));
+
+    final exchange = await repository.sendMessage(10, 'Nên tập gì?');
+
+    expect(exchange.assistant.assistantPayload?.intent, 'WORKOUT');
+    expect(exchange.assistant.assistantPayload?.safetyLevel, 'CAUTION');
+    expect(exchange.assistant.assistantPayload?.evidenceIds, [
+      'WORKOUT_INTENT',
+      'READINESS_REQUIRED',
+    ]);
+    expect(
+      exchange.assistant.assistantPayload?.followUpQuestions,
+      hasLength(3),
+    );
+  });
+
+  test('conversation history restores assistant payload', () async {
+    final interceptor = _QueueInterceptor([
+      {
+        'id': 10,
+        'title': 'Bữa ăn',
+        'requestedMode': 'PERSONALIZED',
+        'messages': [
+          {'id': 1, 'role': 'USER', 'content': 'Gợi ý bữa ăn'},
+          {
+            'id': 2,
+            'role': 'ASSISTANT',
+            'content': 'Bạn có thể ăn món này.',
+            'assistantPayload': {
+              'intent': 'NUTRITION',
+              'safetyLevel': 'NORMAL',
+              'confidence': 'HIGH',
+              'evidenceIds': ['NUTRITION_INTENT'],
+              'followUpQuestions': <String>[],
+              'proposal': {'allowedAction': 'ADD_MEAL_ENTRY_PROPOSAL'},
+              'recommendation': {
+                'id': 91,
+                'version': 1,
+                'status': 'APPLIED',
+                'type': 'NUTRITION',
+                'title': 'Bữa trưa',
+                'content': 'Phù hợp mục tiêu đạm.',
+                'actionPreview': {
+                  'dishName': 'Cơm gà',
+                  'entries': [
+                    {
+                      'name': 'Cơm gà',
+                      'servingMultiplier': 1,
+                      'servingUnit': 'phần',
+                      'calories': 520,
+                      'protein': 42,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    ]);
+    final repository = AiRepository(_dio(interceptor));
+
+    final conversation = await repository.getConversation(10);
+
+    expect(conversation.messages, hasLength(2));
+    expect(conversation.messages.last.assistantPayload?.intent, 'NUTRITION');
+    expect(
+      conversation.messages.last.assistantPayload?.proposal['allowedAction'],
+      'ADD_MEAL_ENTRY_PROPOSAL',
+    );
+    expect(conversation.messages.last.proposal, isA<MealProposal>());
+    expect(conversation.messages.last.proposal?.status, ProposalStatus.applied);
   });
 }
 

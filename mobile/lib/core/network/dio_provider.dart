@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/auth/application/auth_controller.dart';
 import '../config/env_config.dart';
 import 'auth_interceptor.dart';
+import 'correlation_id_interceptor.dart';
 import 'token_storage.dart';
 
 /// Configured [Dio] instance for communicating with the Spring Boot backend.
@@ -68,6 +69,7 @@ final dioProvider = Provider<Dio>((ref) {
   );
 
   dio.interceptors.addAll([
+    CorrelationIdInterceptor(),
     authInterceptor,
     if (EnvConfig.isDebugLogging)
       LogInterceptor(

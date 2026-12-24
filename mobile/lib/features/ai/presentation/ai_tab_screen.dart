@@ -11,6 +11,68 @@ import 'widgets/ai_recommendation_card.dart';
 class AiTabScreen extends ConsumerWidget {
   const AiTabScreen({super.key});
 
+  Future<void> _handleDismissRecommendation(
+    BuildContext context,
+    WidgetRef ref,
+    AiRecommendation recommendation,
+  ) async {
+    final response = await showDialog<({String? reason, String? feedback})>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Vì sao đề xuất này chưa phù hợp?'),
+        children: [
+          for (final option in const [
+            (code: 'NOT_RELEVANT', label: 'Không phù hợp mục tiêu của tôi'),
+            (code: 'TOO_HARD', label: 'Quá khó hoặc tốn quá nhiều thời gian'),
+            (code: 'DISLIKE', label: 'Tôi không thích bài tập hoặc món ăn này'),
+            (
+              code: 'NO_EQUIPMENT',
+              label: 'Tôi không có thiết bị hoặc nguyên liệu phù hợp',
+            ),
+            (code: 'PAIN', label: 'Không phù hợp vì đang đau hoặc khó chịu'),
+            (code: 'ALREADY_DONE', label: 'Tôi đã thực hiện nội dung này'),
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, (
+                reason: option.code,
+                feedback: option.label,
+              )),
+              child: Text(option.label),
+            ),
+          SimpleDialogOption(
+            onPressed: () =>
+                Navigator.pop(dialogContext, (reason: null, feedback: null)),
+            child: const Text('Bỏ qua, không nêu lý do'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text(
+              'Hủy',
+              style: TextStyle(color: AppColors.textSecondary),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (response == null || !context.mounted) return;
+
+    await ref
+        .read(aiCoachProvider.notifier)
+        .dismissRecommendation(
+          recommendation.id,
+          reason: response.reason,
+          feedback: response.feedback,
+        );
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Đã ghi nhận phản hồi và bỏ qua đề xuất'),
+        duration: Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
   Future<void> _handleApplyRecommendation(
     BuildContext context,
     WidgetRef ref,
@@ -710,19 +772,8 @@ class AiTabScreen extends ConsumerWidget {
               return AIRecommendationCard(
                 recommendation: rec,
                 onApply: () => _handleApplyRecommendation(context, ref, rec),
-                onDismiss: () async {
-                  await ref
-                      .read(aiCoachProvider.notifier)
-                      .dismissRecommendation(rec.id);
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Đã bỏ qua đề xuất'),
-                      duration: Duration(seconds: 2),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                },
+                onDismiss: () =>
+                    _handleDismissRecommendation(context, ref, rec),
               );
             }),
         ],

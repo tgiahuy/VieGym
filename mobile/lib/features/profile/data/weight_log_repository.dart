@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/dio_provider.dart';
+import '../../workout/domain/workout_models.dart';
 import '../application/progress_controller.dart';
 
 final weightLogRepositoryProvider = Provider<WeightLogRepository>((ref) {
@@ -75,11 +76,7 @@ class WeightLogRepository {
     final tdee = (metricsMap?['tdeeKcal'] as num?)?.toInt();
 
     return UpsertWeightLogResult(
-      weightLog: WeightLogItem(
-        id: id,
-        date: displayDate,
-        weightKg: weight,
-      ),
+      weightLog: WeightLogItem(id: id, date: displayDate, weightKg: weight),
       metricsUpdated: metricsUpdated,
       bmi: bmi,
       bmrKcal: bmr,
@@ -120,11 +117,7 @@ class WeightLogRepository {
             '${parsed.day.toString().padLeft(2, '0')}/${parsed.month.toString().padLeft(2, '0')}';
       } catch (_) {}
       final weight = (map['weightKg'] as num?)?.toDouble() ?? 0.0;
-      return WeightLogItem(
-        id: id,
-        date: displayDate,
-        weightKg: weight,
-      );
+      return WeightLogItem(id: id, date: displayDate, weightKg: weight);
     }).toList();
   }
 
@@ -222,29 +215,57 @@ class WeightLogRepository {
       final title = map['title'] as String? ?? 'Buổi tập';
       final completedAtStr = map['completedAt'] as String? ?? '';
       final completedAt = DateTime.tryParse(completedAtStr) ?? DateTime.now();
+      final workoutDate = DateTime.tryParse(
+        map['workoutDate'] as String? ?? '',
+      );
       final durationSeconds = (map['durationSeconds'] as num?)?.toInt() ?? 0;
       final totalVolumeKg = (map['totalVolumeKg'] as num?)?.toDouble() ?? 0.0;
       final totalExercises = (map['totalExercises'] as num?)?.toInt() ?? 0;
       final prCount = (map['prCount'] as num?)?.toInt() ?? 0;
+      final exercises = (map['exercises'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .where((exercise) => exercise['completed'] as bool? ?? true)
+          .map((exercise) {
+            final sets = (exercise['sets'] as List<dynamic>? ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .where((set) => set['completed'] as bool? ?? true)
+                .map(
+                  (set) => HistorySetLog(
+                    setNumber: (set['setNumber'] as num?)?.toInt() ?? 0,
+                    weightKg: (set['weightKg'] as num?)?.toDouble() ?? 0,
+                    reps: (set['reps'] as num?)?.toInt() ?? 0,
+                    rpe: (set['rpe'] as num?)?.toDouble(),
+                  ),
+                )
+                .toList();
+            return HistoryExerciseLog(
+              exerciseId: ((exercise['exerciseId'] as num?)?.toInt() ?? 0)
+                  .toString(),
+              exerciseName: exercise['exerciseName'] as String? ?? 'Bài tập',
+              primaryMuscle:
+                  exercise['primaryMuscle'] as String? ?? 'Không xác định',
+              sets: sets,
+            );
+          })
+          .toList();
 
       return WorkoutLogServerItem(
         id: id,
         title: title,
         completedAt: completedAt,
+        workoutDate: workoutDate,
         durationMinutes: durationSeconds ~/ 60,
         totalVolumeKg: totalVolumeKg,
         totalExercises: totalExercises,
         prCount: prCount,
+        exercises: exercises,
       );
     }).toList();
   }
 }
 
 class WeightTrendPointItem {
-  const WeightTrendPointItem({
-    required this.date,
-    required this.weightKg,
-  });
+  const WeightTrendPointItem({required this.date, required this.weightKg});
 
   final DateTime date;
   final double weightKg;
@@ -279,17 +300,21 @@ class WorkoutLogServerItem {
     required this.id,
     required this.title,
     required this.completedAt,
+    this.workoutDate,
     required this.durationMinutes,
     required this.totalVolumeKg,
     required this.totalExercises,
     required this.prCount,
+    this.exercises = const [],
   });
 
   final int id;
   final String title;
   final DateTime completedAt;
+  final DateTime? workoutDate;
   final int durationMinutes;
   final double totalVolumeKg;
   final int totalExercises;
   final int prCount;
+  final List<HistoryExerciseLog> exercises;
 }

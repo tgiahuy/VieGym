@@ -1,0 +1,18 @@
+services:
+  ai-pilot-metrics:
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "127.0.0.1:19090:9090"
+    volumes:
+      - ./docker/prometheus/ai-pilot.yml:/etc/prometheus/prometheus.yml:ro
+      - ai-pilot-metrics:/prometheus
+    networks:
+      - edge-net
+    restart: unless-stopped
+
+volumes:
+  ai-pilot-metrics:

@@ -43,8 +43,10 @@ public class WorkoutSchedulePlanningService {
 
     private static final Set<String> SOURCE_TYPES =
             Set.of("MANUAL", "USER_PROGRAM", "AI", "ADMIN_TEMPLATE");
-    private static final Set<String> SCOPES = Set.of("ONE_DAY", "WEEK");
+    private static final Set<String> SCOPES = Set.of("ONE_DAY", "WEEK", "ROADMAP");
     private static final int MAX_WEEK_ITEMS = 7;
+    private static final int MAX_ROADMAP_ITEMS = 366;
+    private static final int MAX_ROADMAP_DAYS = 52 * 7;
 
     private final JdbcTemplate jdbc;
     private final WorkoutScheduleService schedules;
@@ -65,7 +67,18 @@ public class WorkoutSchedulePlanningService {
     @Transactional
     public ScheduleProposalResponse createProposal(
             Long userId, CreateScheduleProposalRequest request) {
+        return createProposal(userId, request, false);
+    }
+
+    @Transactional
+    public ScheduleProposalResponse createProposal(
+            Long userId, CreateScheduleProposalRequest request, boolean replaceExisting) {
         RequestContext context = validateBaseRequest(request);
+        if ("ROADMAP".equals(context.scope())
+                && !Set.of("MANUAL", "AI").contains(context.sourceType())) {
+            throw validation(
+                    "scope", "INVALID", "ROADMAP is supported only for manual and AI plans");
+        }
         List<ProposedItem> items =
                 switch (context.sourceType()) {
                     case "MANUAL", "AI" -> buildDirectItems(request, context.scope());
@@ -73,8 +86,9 @@ public class WorkoutSchedulePlanningService {
                     case "ADMIN_TEMPLATE" -> buildTemplateItems(request, context.scope());
                     default -> throw new IllegalStateException("Unsupported source type");
                 };
-        validateDates(userId, items, context.scope());
-        detectExistingConflicts(userId, items);
+        validateDates(userId, items, context.scope(), context.sourceType());
+        detectExistingConflicts(
+                userId, items, replaceExisting && "AI".equals(context.sourceType()));
 
         SourceMetadata source = sourceMetadata(userId, request, context.sourceType());
         OffsetDateTime expiresAt = OffsetDateTime.now(ZoneOffset.UTC).plusMinutes(30);
@@ -143,6 +157,12 @@ public class WorkoutSchedulePlanningService {
 
     @Transactional
     public ApplyScheduleProposalResponse apply(Long userId, Long proposalId) {
+        return apply(userId, proposalId, false);
+    }
+
+    @Transactional
+    public ApplyScheduleProposalResponse apply(
+            Long userId, Long proposalId, boolean replaceExisting) {
         List<ProposalRow> proposals =
                 jdbc.query(
                         "select id, source_type, scope, source_id, source_version, status, expires_at, applied_at from workout_schedule_proposals where id = ? and user_id = ? for update",
@@ -176,6 +196,9 @@ public class WorkoutSchedulePlanningService {
         revalidateSource(userId, proposal);
 
         List<ScheduleProposalItemResponse> items = loadProposalItems(proposalId);
+        if (replaceExisting && "AI".equals(proposal.sourceType())) {
+            cancelFutureAiSchedules(userId, items);
+        }
         detectExistingConflicts(
                 userId,
                 items.stream()
@@ -187,7 +210,8 @@ public class WorkoutSchedulePlanningService {
                                                 item.scheduledTime(),
                                                 item.title(),
                                                 item.exercises()))
-                        .toList());
+                        .toList(),
+                false);
 
         try {
             for (ScheduleProposalItemResponse item : items) {
@@ -240,6 +264,10 @@ public class WorkoutSchedulePlanningService {
         if ("WEEK".equals(scope)
                 && (request.items().size() < 1 || request.items().size() > MAX_WEEK_ITEMS)) {
             throw validation("items", "INVALID_SIZE", "WEEK supports between one and seven items");
+        }
+        if ("ROADMAP".equals(scope) && request.items().size() > MAX_ROADMAP_ITEMS) {
+            throw validation(
+                    "items", "INVALID_SIZE", "ROADMAP supports at most 366 workout sessions");
         }
         List<ProposedItem> result = new ArrayList<>();
         for (int index = 0; index < request.items().size(); index++) {
@@ -418,7 +446,8 @@ public class WorkoutSchedulePlanningService {
                 rs.getString("note"));
     }
 
-    private void validateDates(Long userId, List<ProposedItem> items, String scope) {
+    private void validateDates(
+            Long userId, List<ProposedItem> items, String scope, String sourceType) {
         Set<LocalDate> unique = new HashSet<>();
         ZoneId timezone =
                 userProfiles
@@ -428,7 +457,8 @@ public class WorkoutSchedulePlanningService {
                         .orElse(ZoneId.of("Asia/Ho_Chi_Minh"));
         LocalDate today = LocalDate.now(clock.withZone(timezone));
         for (ProposedItem item : items) {
-            if (item.date().isBefore(today)) {
+            boolean isManualBackfill = "MANUAL".equals(sourceType) && "ONE_DAY".equals(scope);
+            if (item.date().isBefore(today) && !isManualBackfill) {
                 throw validation(
                         "scheduledDate", "PAST_DATE", "Scheduled date cannot be in the past");
             }
@@ -449,23 +479,42 @@ public class WorkoutSchedulePlanningService {
                 throw validation(
                         "scheduledDate", "OUTSIDE_WEEK", "All WEEK items must be in one week");
             }
+        } else if ("ROADMAP".equals(scope)) {
+            LocalDate firstDate =
+                    items.stream().map(ProposedItem::date).min(LocalDate::compareTo).orElseThrow();
+            LocalDate lastDate =
+                    items.stream().map(ProposedItem::date).max(LocalDate::compareTo).orElseThrow();
+            if (!lastDate.isBefore(firstDate.plusDays(MAX_ROADMAP_DAYS))) {
+                throw validation(
+                        "scheduledDate",
+                        "OUTSIDE_ROADMAP",
+                        "ROADMAP cannot span more than 52 weeks");
+            }
         }
     }
 
     private void detectExistingConflicts(Long userId, List<ProposedItem> items) {
+        detectExistingConflicts(userId, items, false);
+    }
+
+    private void detectExistingConflicts(
+            Long userId, List<ProposedItem> items, boolean ignoreAiSchedules) {
         for (ProposedItem item : items) {
             Integer count;
+            String sourceFilter = ignoreAiSchedules ? " and source_type <> 'AI'" : "";
             if (item.time() == null) {
                 count =
                         jdbc.queryForObject(
-                                "select count(*) from workout_schedules where user_id = ? and scheduled_date = ? and scheduled_time is null and status = 'PLANNED'",
+                                "select count(*) from workout_schedules where user_id = ? and scheduled_date = ? and scheduled_time is null and status = 'PLANNED'"
+                                        + sourceFilter,
                                 Integer.class,
                                 userId,
                                 Date.valueOf(item.date()));
             } else {
                 count =
                         jdbc.queryForObject(
-                                "select count(*) from workout_schedules where user_id = ? and scheduled_date = ? and scheduled_time = ? and status = 'PLANNED'",
+                                "select count(*) from workout_schedules where user_id = ? and scheduled_date = ? and scheduled_time = ? and status = 'PLANNED'"
+                                        + sourceFilter,
                                 Integer.class,
                                 userId,
                                 Date.valueOf(item.date()),
@@ -477,6 +526,19 @@ public class WorkoutSchedulePlanningService {
                         "A planned workout already exists at " + item.date() + " " + item.time());
             }
         }
+    }
+
+    private void cancelFutureAiSchedules(
+            Long userId, List<ScheduleProposalItemResponse> proposalItems) {
+        LocalDate firstDate =
+                proposalItems.stream()
+                        .map(ScheduleProposalItemResponse::scheduledDate)
+                        .min(LocalDate::compareTo)
+                        .orElseThrow();
+        jdbc.update(
+                "update workout_schedules s set status = 'CANCELLED', cancel_reason = 'Replaced by a new personalized AI schedule', updated_at = now() where s.user_id = ? and s.source_type = 'AI' and s.status = 'PLANNED' and s.scheduled_date >= ? and not exists (select 1 from workout_sessions ws where ws.workout_schedule_id = s.id and ws.status in ('IN_PROGRESS', 'PAUSED'))",
+                userId,
+                Date.valueOf(firstDate));
     }
 
     private SourceMetadata sourceMetadata(

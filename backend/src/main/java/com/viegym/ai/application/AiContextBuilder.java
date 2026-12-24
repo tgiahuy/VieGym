@@ -3,6 +3,12 @@ package com.viegym.ai.application;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.viegym.ai.personalization.FeatureValue;
+import com.viegym.ai.personalization.PersonalizationContextAssembler;
+import com.viegym.ai.personalization.PersonalizationContextV2;
+import com.viegym.ai.personalization.PersonalizationFeatureRequest;
+import com.viegym.ai.personalization.PersonalizationFeatureService;
+import com.viegym.ai.personalization.RecoveryEstimator;
 import com.viegym.common.error.ApiErrorCode;
 import com.viegym.common.error.ApiException;
 import java.math.BigDecimal;
@@ -31,9 +37,10 @@ import org.springframework.stereotype.Component;
 /**
  * Builds the minimal personal context and the candidate shortlist sent to the AI service.
  *
- * <p>Allergies and disliked foods are applied here as a hard filter on the food shortlist and are
- * never sent to the provider. Muscles trained less than {@value #RECOVERY_HOURS} hours ago are
- * reported as RECOVERING and their exercises are ranked last.
+ * <p>With personalization consent, allergies and disliked foods are applied here as a hard filter
+ * and are never sent to the provider. Muscles trained less than {@value #RECOVERY_HOURS} hours ago
+ * are reported as RECOVERING and their exercises are ranked last. Without consent, candidate
+ * selection uses only request-scoped filters and public catalog data.
  */
 @Component
 public class AiContextBuilder {
@@ -43,15 +50,33 @@ public class AiContextBuilder {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final int maxBytes;
+    private final AiFeatureFlags featureFlags;
+    private final PersonalizationFeatureService featureService;
+    private final PersonalizationContextAssembler contextAssembler;
+    private final SafetyConstraintEngine safetyConstraints;
+    private final AiTelemetry telemetry;
+    private final CandidateRankingService candidateRanking;
 
     public AiContextBuilder(
             JdbcTemplate jdbc,
             ObjectMapper objectMapper,
             Clock clock,
+            AiFeatureFlags featureFlags,
+            PersonalizationFeatureService featureService,
+            PersonalizationContextAssembler contextAssembler,
+            SafetyConstraintEngine safetyConstraints,
+            AiTelemetry telemetry,
+            CandidateRankingService candidateRanking,
             @Value("${AI_MAX_CONTEXT_BYTES:16384}") int maxBytes) {
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.featureFlags = featureFlags;
+        this.featureService = featureService;
+        this.contextAssembler = contextAssembler;
+        this.safetyConstraints = safetyConstraints;
+        this.telemetry = telemetry;
+        this.candidateRanking = candidateRanking;
         this.maxBytes = maxBytes;
     }
 
@@ -61,16 +86,86 @@ public class AiContextBuilder {
 
     public ContextBundle build(
             Long userId, String purpose, CandidateQuery query, boolean personalized) {
+        String normalizedPurpose = normalizePurpose(purpose);
+        boolean contextV2 = personalized && featureFlags.isContextV2EnabledFor(userId);
+        telemetry.recordRolloutDecision(
+                "CONTEXT_V2", contextV2, featureFlags.getRolloutPercentage());
+        if ("WORKOUT_PLAN".equals(normalizedPurpose)) {
+            telemetry.recordRolloutDecision(
+                    "READINESS",
+                    personalized && featureFlags.isReadinessEnabledFor(userId),
+                    featureFlags.getRolloutPercentage());
+            telemetry.recordRolloutDecision(
+                    "WORKOUT_RANKING_V2",
+                    personalized && featureFlags.isWorkoutRankingV2EnabledFor(userId),
+                    featureFlags.getRolloutPercentage());
+        }
         Map<String, Object> data = new LinkedHashMap<>();
-        List<Map<String, Object>> recovery = recovery(userId);
-        List<String> injuries = injuries(userId);
+        PersonalizationFeatureRequest personalizationRequest =
+                personalized
+                                && (featureFlags.isContextV2EnabledFor(userId)
+                                        || featureFlags.isReadinessEnabledFor(userId)
+                                        || featureFlags.isWorkoutRankingV2EnabledFor(userId)
+                                        || (featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                                                && "WORKOUT_PLAN"
+                                                        .equals(normalizePurpose(purpose)))
+                                        || (featureFlags.isNutritionAdaptationEnabledFor(userId)
+                                                && "MEAL_PLAN"
+                                                        .equals(normalizePurpose(purpose))))
+                        ? featureService.request(userId, purpose, query.date(), zone(userId))
+                        : null;
+        PersonalizationFeatureRequest featureRequest =
+                featureFlags.isContextV2EnabledFor(userId)
+                                || (featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                                        && "WORKOUT_PLAN".equals(normalizePurpose(purpose)))
+                                || (featureFlags.isNutritionAdaptationEnabledFor(userId)
+                                        && "MEAL_PLAN".equals(normalizePurpose(purpose)))
+                        ? personalizationRequest
+                        : null;
+        List<String> injuries = personalized ? injuries(userId) : List.of();
+        SafetyConstraintEngine.SafetyDecision safety =
+                personalized
+                                && (featureFlags.isReadinessEnabledFor(userId)
+                                        || (featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                                                && "WORKOUT_PLAN"
+                                                        .equals(normalizePurpose(purpose))))
+                        ? safetyConstraints.evaluate(userId, query.date(), injuries)
+                        : null;
+        if (safety != null
+                && safety.blocked()
+                && "WORKOUT_PLAN".equals(normalizePurpose(purpose))) {
+            throw new ApiException(
+                    ApiErrorCode.VALIDATION_ERROR,
+                    "Không thể tạo buổi tập khi mức đau hiện tại từ 7/10 trở lên");
+        }
+        List<Map<String, Object>> recovery =
+                personalized
+                        ? featureFlags.isReadinessEnabledFor(userId)
+                                        || (featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                                                && "WORKOUT_PLAN"
+                                                        .equals(normalizePurpose(purpose)))
+                                ? recoveryV2(personalizationRequest)
+                                : recovery(userId)
+                        : List.of();
         if (personalized) {
-            addHealth(userId, data);
+            if (featureRequest == null) {
+                addHealth(userId, data);
+            } else {
+                contextAssembler.applyFoundation(featureRequest, data);
+            }
             Map<String, Object> target = addNutrition(userId, data);
             addToday(userId, query.date(), target, data);
             addWorkout(userId, data);
             if (!recovery.isEmpty()) data.put("recovery", recovery);
             if (!injuries.isEmpty()) data.put("injuries", injuries);
+            if (safety != null) {
+                data.put(
+                        "safety",
+                        Map.of(
+                                "blocked", safety.blocked(),
+                                "reasonCodes", safety.reasonCodes(),
+                                "ruleVersion", safety.ruleVersion()));
+            }
             addPreferences(userId, data);
         }
         Set<String> recovering =
@@ -78,30 +173,258 @@ public class AiContextBuilder {
                         .filter(row -> "RECOVERING".equals(row.get("status")))
                         .map(row -> String.valueOf(row.get("muscle")))
                         .collect(Collectors.toSet());
+        Set<String> avoided =
+                recovery.stream()
+                        .filter(row -> "AVOID".equals(row.get("status")))
+                        .map(row -> String.valueOf(row.get("muscle")))
+                        .collect(Collectors.toSet());
         Map<String, Object> candidates = new LinkedHashMap<>();
-        candidates.put("foods", foods(userId, query));
-        candidates.put("exercises", exercises(userId, query, recovering, injuries, personalized));
-        enforceBudget(data, candidates);
+        candidates.put(
+                "foods", foods(userId, query, personalizationRequest, personalized));
+        candidates.put(
+                "exercises",
+                exercises(
+                        userId,
+                        query,
+                        recovering,
+                        avoided,
+                        injuries,
+                        safety,
+                        personalizationRequest,
+                        personalized));
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("contextVersion", "context-v1");
+        context.put("consentMode", personalized ? "ENABLED" : "DISABLED");
+        context.put("data", data);
+        context.put("metadata", metadata(userId, purpose, personalized, data, featureRequest));
+        enforceBudget(context, candidates);
+        Map<String, Object> shadowContext =
+                featureFlags.isContextV2EnabledFor(userId)
+                                || (featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                                        && "WORKOUT_PLAN".equals(normalizePurpose(purpose)))
+                                || (featureFlags.isNutritionAdaptationEnabledFor(userId)
+                                        && "MEAL_PLAN".equals(normalizePurpose(purpose)))
+                        ? shadowContext(
+                                personalizationRequest,
+                                purpose,
+                                query.date(),
+                                zone(userId),
+                                personalized,
+                                context)
+                        : null;
+        if (shadowContext == null && personalized && featureFlags.isContextV2ShadowEnabled()) {
+            try {
+                ZoneId timezone = zone(userId);
+                PersonalizationFeatureRequest shadowRequest =
+                        personalizationRequest != null
+                                ? personalizationRequest
+                                : featureService.request(userId, purpose, query.date(), timezone);
+                shadowContext =
+                        shadowContext(shadowRequest, purpose, query.date(), timezone, true, context);
+            } catch (RuntimeException exception) {
+                telemetry.recordContextShadowFailure(normalizedPurpose);
+            }
+        }
+        return new ContextBundle(
+                Collections.unmodifiableMap(context),
+                candidates,
+                shadowContext,
+                OffsetDateTime.now(clock).plusDays(7));
+    }
+
+    public ContextBundle general() {
+        ZoneId timezone = ZoneId.of("Asia/Ho_Chi_Minh");
         return new ContextBundle(
                 Map.of(
                         "contextVersion",
                         "context-v1",
                         "consentMode",
-                        personalized ? "ENABLED" : "DISABLED",
+                        "DISABLED",
                         "data",
-                        data),
-                candidates,
-                OffsetDateTime.now(clock).plusDays(7));
+                        Map.of(),
+                        "metadata",
+                        Map.of(
+                                "purpose", "CHAT",
+                                "asOf", OffsetDateTime.now(clock.withZone(timezone)).toString(),
+                                "timezone", timezone.getId(),
+                                "completeness",
+                                        Map.of(
+                                                "status",
+                                                "READY",
+                                                "score",
+                                                100,
+                                                "missingFields",
+                                                List.of(),
+                                                "staleFields",
+                                                List.of()),
+                                "freshness", Map.of())),
+                Map.of("foods", List.of(), "exercises", List.of()),
+                null,
+                null);
     }
 
-    public ContextBundle general() {
-        return new ContextBundle(
-                Map.of(
-                        "contextVersion", "context-v1",
-                        "consentMode", "DISABLED",
-                        "data", Map.of()),
-                Map.of("foods", List.of(), "exercises", List.of()),
-                null);
+    private Map<String, Object> shadowContext(
+            PersonalizationFeatureRequest request,
+            String purpose,
+            LocalDate asOfDate,
+            ZoneId timezone,
+            boolean personalized,
+            Map<String, Object> legacyContext) {
+        long startedAt = System.nanoTime();
+        PersonalizationContextV2 typed =
+                contextAssembler.assembleV2(
+                        request, purpose, asOfDate, timezone, personalized);
+        Map<String, Object> shadow =
+                objectMapper.convertValue(typed, new TypeReference<Map<String, Object>>() {});
+        @SuppressWarnings("unchecked")
+        Map<String, Object> completeness =
+                (Map<String, Object>) shadow.getOrDefault("completeness", Map.of());
+        telemetry.recordContextShadow(
+                purpose,
+                serializedBytes(legacyContext),
+                serializedBytes(shadow),
+                String.valueOf(completeness.get("status")),
+                Duration.ofNanos(System.nanoTime() - startedAt));
+        return Collections.unmodifiableMap(shadow);
+    }
+
+    private int serializedBytes(Object value) {
+        try {
+            return objectMapper.writeValueAsBytes(value).length;
+        } catch (JsonProcessingException exception) {
+            throw new ApiException(ApiErrorCode.INTERNAL_ERROR, "Could not serialize AI context");
+        }
+    }
+
+    private Map<String, Object> metadata(
+            Long userId,
+            String purpose,
+            boolean personalized,
+            Map<String, Object> data,
+            PersonalizationFeatureRequest featureRequest) {
+        ZoneId timezone = zone(userId);
+        Map<String, Object> completeness =
+                featureRequest == null
+                        ? completeness(purpose, personalized, data)
+                        : contextAssembler.completeness(purpose, personalized, data);
+        Map<String, Object> freshness = personalized ? freshness(userId, timezone) : Map.of();
+        @SuppressWarnings("unchecked")
+        List<String> staleFields =
+                freshness.entrySet().stream()
+                        .filter(
+                                entry ->
+                                        "STALE"
+                                                .equals(
+                                                        ((Map<String, Object>) entry.getValue())
+                                                                .get("state")))
+                        .map(Map.Entry::getKey)
+                        .toList();
+        Map<String, Object> enrichedCompleteness = new LinkedHashMap<>(completeness);
+        enrichedCompleteness.put("staleFields", staleFields);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("purpose", normalizePurpose(purpose));
+        result.put("asOf", OffsetDateTime.now(clock.withZone(timezone)).toString());
+        result.put("timezone", timezone.getId());
+        result.put("completeness", enrichedCompleteness);
+        result.put("freshness", freshness);
+        if (featureRequest != null) {
+            result.put("featureSnapshot", contextAssembler.snapshot(featureRequest));
+        }
+        return result;
+    }
+
+    private Map<String, Object> completeness(
+            String purpose, boolean personalized, Map<String, Object> data) {
+        if (!personalized) {
+            return Map.of("status", "READY", "score", 100, "missingFields", List.of());
+        }
+        List<String> required =
+                switch (normalizePurpose(purpose)) {
+                    case "WORKOUT_PLAN" -> List.of("health", "workout");
+                    case "MEAL_PLAN" -> List.of("nutritionTarget", "today");
+                    case "DAILY_RECOMMENDATION" ->
+                            List.of("health", "nutritionTarget", "today", "workout");
+                    default -> List.of("health");
+                };
+        List<String> missing = required.stream().filter(field -> !data.containsKey(field)).toList();
+        int score =
+                required.isEmpty()
+                        ? 100
+                        : ((required.size() - missing.size()) * 100 / required.size());
+        String status = missing.isEmpty() ? "READY" : score == 0 ? "NEEDS_INPUT" : "PARTIAL";
+        return Map.of("status", status, "score", score, "missingFields", missing);
+    }
+
+    private Map<String, Object> freshness(Long userId, ZoneId timezone) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put(
+                "healthProfile",
+                timestampFreshness(
+                        latestTimestamp(
+                                "select updated_at from health_profiles where user_id = ?", userId),
+                        timezone,
+                        180));
+        result.put(
+                "nutritionTarget",
+                timestampFreshness(
+                        latestTimestamp(
+                                "select updated_at from nutrition_targets where user_id = ?",
+                                userId),
+                        timezone,
+                        30));
+        result.put(
+                "workoutHistory",
+                timestampFreshness(
+                        latestTimestamp(
+                                "select max(completed_at) from workout_logs where user_id = ?",
+                                userId),
+                        timezone,
+                        14));
+        List<Date> weightDates =
+                jdbc.queryForList(
+                        "select max(logged_date) from weight_logs where user_id = ?",
+                        Date.class,
+                        userId);
+        LocalDate weightDate =
+                weightDates.isEmpty() || weightDates.getFirst() == null
+                        ? null
+                        : weightDates.getFirst().toLocalDate();
+        result.put("currentWeight", dateFreshness(weightDate, timezone, 14));
+        return result;
+    }
+
+    private Timestamp latestTimestamp(String sql, Long userId) {
+        List<Timestamp> values = jdbc.queryForList(sql, Timestamp.class, userId);
+        return values.isEmpty() ? null : values.getFirst();
+    }
+
+    private Map<String, Object> timestampFreshness(
+            Timestamp observed, ZoneId timezone, int freshDays) {
+        if (observed == null) return Map.of("state", "MISSING");
+        LocalDate date = observed.toInstant().atZone(timezone).toLocalDate();
+        return dateFreshness(date, timezone, freshDays);
+    }
+
+    private Map<String, Object> dateFreshness(LocalDate observed, ZoneId timezone, int freshDays) {
+        if (observed == null) return Map.of("state", "MISSING");
+        long ageDays =
+                Math.max(
+                        0,
+                        java.time.temporal.ChronoUnit.DAYS.between(
+                                observed, LocalDate.now(clock.withZone(timezone))));
+        return Map.of(
+                "state",
+                ageDays <= freshDays ? "FRESH" : "STALE",
+                "observedAt",
+                observed.toString(),
+                "ageDays",
+                ageDays);
+    }
+
+    private static String normalizePurpose(String purpose) {
+        return Set.of("CHAT", "DAILY_RECOMMENDATION", "WORKOUT_PLAN", "MEAL_PLAN").contains(purpose)
+                ? purpose
+                : "CHAT";
     }
 
     /** Calories and macros already logged on {@code date}. */
@@ -148,7 +471,8 @@ public class AiContextBuilder {
     private void addHealth(Long userId, Map<String, Object> data) {
         List<Map<String, Object>> rows =
                 jdbc.queryForList(
-                        "select bmi, bmr_kcal, tdee_kcal, fitness_goal, training_experience "
+                        "select bmi, bmr_kcal, tdee_kcal, fitness_goal, training_experience, "
+                                + "target_weight_kg, workout_days_per_week, session_duration_minutes, roadmap_weeks "
                                 + "from health_profiles where user_id = ?",
                         userId);
         if (!rows.isEmpty()) data.put("health", rows.getFirst());
@@ -267,7 +591,16 @@ public class AiContextBuilder {
                 Timestamp.from(now.minusDays(7).toInstant()));
     }
 
-    /** Declared injury codes; applied as a hard exercise filter even without consent. */
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> recoveryV2(PersonalizationFeatureRequest request) {
+        if (request == null) return List.of();
+        FeatureValue<?> feature = featureService.get(request, RecoveryEstimator.KEY);
+        return feature.value() instanceof List<?> rows
+                ? (List<Map<String, Object>>) (List<?>) rows
+                : List.of();
+    }
+
+    /** Declared injury codes; read only when personalization consent is enabled. */
     private List<String> injuries(Long userId) {
         List<String> rows =
                 jdbc.queryForList(
@@ -281,18 +614,21 @@ public class AiContextBuilder {
             Long userId,
             CandidateQuery query,
             Set<String> recovering,
+            Set<String> avoided,
             List<String> injuries,
+            SafetyConstraintEngine.SafetyDecision safety,
+            PersonalizationFeatureRequest featureRequest,
             boolean personalized) {
         if (query.exerciseLimit() <= 0) return List.of();
         List<Object> args = new ArrayList<>();
         StringBuilder where = new StringBuilder("e.visibility = 'PUBLIC' and e.deleted_at is null");
-        List<String> difficulties = difficulties(userId);
+        List<String> difficulties = personalized ? difficulties(userId) : List.of("BEGINNER");
         where.append(" and e.difficulty in (")
                 .append(placeholders(difficulties.size()))
                 .append(')');
         args.addAll(difficulties);
 
-        List<Long> equipment = availableEquipment(userId, query.equipmentIds());
+        List<Long> equipment = availableEquipment(userId, query.equipmentIds(), personalized);
         if (!equipment.isEmpty()) {
             where.append(
                             " and not exists (select 1 from exercise_equipment xe where xe.exercise_id = e.id "
@@ -310,7 +646,10 @@ public class AiContextBuilder {
                     .append("))");
             args.addAll(query.muscleCodes());
         }
-        Set<String> injuredMuscles = InjuryExerciseRules.excludedMuscles(injuries);
+        Set<String> injuredMuscles =
+                new java.util.LinkedHashSet<>(InjuryExerciseRules.excludedMuscles(injuries));
+        injuredMuscles.addAll(avoided);
+        if (safety != null) injuredMuscles.addAll(safety.excludedMuscles());
         if (!injuredMuscles.isEmpty()) {
             where.append(
                             " and not exists (select 1 from exercise_muscle_groups emg "
@@ -320,7 +659,11 @@ public class AiContextBuilder {
                     .append("))");
             args.addAll(injuredMuscles);
         }
-        for (String fragment : InjuryExerciseRules.excludedNameFragments(injuries)) {
+        Set<String> excludedNameFragments =
+                new java.util.LinkedHashSet<>(
+                        InjuryExerciseRules.excludedNameFragments(injuries));
+        if (safety != null) excludedNameFragments.addAll(safety.excludedNameFragments());
+        for (String fragment : excludedNameFragments) {
             where.append(" and lower(e.name) not like ?");
             args.add("%" + fragment + "%");
         }
@@ -339,7 +682,7 @@ public class AiContextBuilder {
                         : "case when b.primary_muscle in ("
                                 + placeholders(deprioritized.size())
                                 + ") then 1 else 0 end";
-        String seed = userId + ":" + query.date();
+        String seed = (personalized ? userId : "general") + ":" + query.date();
         List<Object> rankArgs = new ArrayList<>(deprioritized);
         rankArgs.add(seed);
 
@@ -381,8 +724,18 @@ public class AiContextBuilder {
         if (personalized) all.add(userId);
         all.addAll(rankArgs);
         all.addAll(args);
-        all.add(query.exerciseLimit());
-        return jdbc.query(
+        boolean rankingV2Built =
+                personalized
+                        && (featureFlags.isContextV2EnabledFor(userId)
+                                || featureFlags.isWorkoutRankingV2EnabledFor(userId)
+                                || featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId));
+        int poolLimit =
+                rankingV2Built
+                        ? Math.max(query.exerciseLimit() * 4, 60)
+                        : query.exerciseLimit();
+        all.add(poolLimit);
+        List<Map<String, Object>> rows =
+                jdbc.query(
                 sql,
                 (rs, row) -> {
                     Map<String, Object> item = new LinkedHashMap<>();
@@ -395,19 +748,40 @@ public class AiContextBuilder {
                     BigDecimal weight = rs.getBigDecimal("last_weight_kg");
                     if (weight != null) item.put("lastWeightKg", weight);
                     return item;
-                },
-                all.toArray());
+                        },
+                        all.toArray());
+        if (!rankingV2Built) return rows;
+        List<Map<String, Object>> legacyOrder =
+                rows.stream().limit(query.exerciseLimit()).toList();
+        List<Map<String, Object>> rankedCandidates =
+                candidateRanking.rankExercises(
+                        userId,
+                        query.date(),
+                        rows,
+                        legacyOrder,
+                        recoveryV2(featureRequest),
+                        featureRequest,
+                        query.exerciseLimit());
+        return featureFlags.isWorkoutRankingV2EnabledFor(userId)
+                        || featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId)
+                ? rankedCandidates
+                : legacyOrder;
     }
 
-    private List<Map<String, Object>> foods(Long userId, CandidateQuery query) {
+    private List<Map<String, Object>> foods(
+            Long userId,
+            CandidateQuery query,
+            PersonalizationFeatureRequest featureRequest,
+            boolean personalized) {
         if (query.foodLimit() <= 0) return List.of();
-        FoodExclusionMatcher exclusions = exclusions(userId);
+        FoodExclusionMatcher exclusions =
+                personalized ? exclusions(userId) : new FoodExclusionMatcher(List.of(), List.of());
         List<Map<String, Object>> rows =
                 jdbc.queryForList(
                         "select id, name, search_name, category, serving_unit, calories_per_serving, "
                                 + "protein_g_per_serving, carbs_g_per_serving, fat_g_per_serving "
                                 + "from foods where visibility = 'PUBLIC' and deleted_at is null order by id");
-        Random random = new Random(Objects.hash(userId, query.date()));
+        Random random = new Random(Objects.hash(personalized ? userId : "general", query.date()));
         Map<String, List<Map<String, Object>>> byCategory = new TreeMap<>();
         Map<Object, Double> score = new LinkedHashMap<>();
         for (Map<String, Object> row : rows) {
@@ -450,7 +824,23 @@ public class AiContextBuilder {
             }
             if (!added) break;
         }
-        return result;
+        boolean rankingV2Built =
+                personalized
+                        && (featureFlags.isContextV2EnabledFor(userId)
+                                || featureFlags.isWorkoutRankingV2EnabledFor(userId));
+        if (!rankingV2Built) return result;
+        List<Map<String, Object>> eligible =
+                byCategory.values().stream().flatMap(List::stream).map(AiContextBuilder::food).toList();
+        List<Map<String, Object>> ranked =
+                candidateRanking.rankFoods(
+                        userId,
+                        query.date(),
+                        eligible,
+                        result,
+                        query.foodCategories(),
+                        featureRequest,
+                        query.foodLimit());
+        return featureFlags.isWorkoutRankingV2EnabledFor(userId) ? ranked : result;
     }
 
     private static Map<String, Object> food(Map<String, Object> row) {
@@ -493,14 +883,16 @@ public class AiContextBuilder {
     }
 
     /** Empty list = no equipment filter (user never configured equipment). */
-    private List<Long> availableEquipment(Long userId, Set<Long> requested) {
+    private List<Long> availableEquipment(Long userId, Set<Long> requested, boolean personalized) {
         List<Long> equipment =
                 requested != null
                         ? new ArrayList<>(requested)
-                        : jdbc.queryForList(
-                                "select equipment_id from user_equipment_preferences where user_id = ?",
-                                Long.class,
-                                userId);
+                        : personalized
+                                ? jdbc.queryForList(
+                                        "select equipment_id from user_equipment_preferences where user_id = ?",
+                                        Long.class,
+                                        userId)
+                                : new ArrayList<>();
         if (equipment.isEmpty()) return List.of();
         equipment.addAll(
                 jdbc.queryForList(
@@ -519,10 +911,11 @@ public class AiContextBuilder {
         }
     }
 
-    private void enforceBudget(Map<String, Object> data, Map<String, Object> candidates) {
+    private void enforceBudget(Map<String, Object> context, Map<String, Object> candidates) {
         try {
             int bytes =
-                    objectMapper.writeValueAsBytes(Map.of("data", data, "candidates", candidates))
+                    objectMapper.writeValueAsBytes(
+                                    Map.of("context", context, "candidates", candidates))
                             .length;
             if (bytes > maxBytes) {
                 throw new ApiException(
@@ -544,8 +937,9 @@ public class AiContextBuilder {
     }
 
     /**
-     * What to shortlist. {@code equipmentIds == null} means "use the user's saved equipment"; empty
-     * muscle/category sets mean "no filter".
+     * What to shortlist. With personalization enabled, {@code equipmentIds == null} means "use the
+     * user's saved equipment"; otherwise it means "no equipment filter". Empty muscle/category sets
+     * mean "no filter".
      */
     public record CandidateQuery(
             LocalDate date,
@@ -564,5 +958,6 @@ public class AiContextBuilder {
     public record ContextBundle(
             Map<String, Object> context,
             Map<String, Object> candidates,
+            Map<String, Object> shadowContext,
             OffsetDateTime expiresAt) {}
 }

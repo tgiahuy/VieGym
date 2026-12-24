@@ -1,17 +1,20 @@
 package com.viegym;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.viegym.common.api.ApiResponse;
+import com.viegym.ai.application.AiTelemetry;
 import com.viegym.common.api.PageResponse;
 import com.viegym.common.api.Pagination;
 import com.viegym.common.error.ApiErrorCode;
@@ -26,11 +29,13 @@ import com.viegym.observability.CorrelationId;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import java.util.Arrays;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -50,8 +55,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers
-@SpringBootTest
+@SpringBootTest(properties = "management.endpoints.web.exposure.include=health,info,prometheus")
 @AutoConfigureMockMvc
+@AutoConfigureObservability
 @Import(BackendApplicationTests.TestController.class)
 class BackendApplicationTests {
 
@@ -75,6 +81,7 @@ class BackendApplicationTests {
     @Autowired JdbcTemplate jdbcTemplate;
     @Autowired MockMvc mockMvc;
     @Autowired Environment environment;
+    @Autowired AiTelemetry aiTelemetry;
 
     @Test
     void connectsToPostgreSqlUsingEnvironmentConfiguration() {
@@ -238,6 +245,18 @@ class BackendApplicationTests {
         mockMvc.perform(get("/actuator/health/readiness"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    @Test
+    void exposesInternalPrometheusMetricsForAiRollout() throws Exception {
+        aiTelemetry.recordProviderCall("CHAT", "SUCCESS", "context-v2", Duration.ofMillis(10));
+        aiTelemetry.recordRolloutDecision("STRUCTURED_CHAT", true, 5);
+
+        mockMvc.perform(get("/actuator/prometheus"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("viegym_ai_provider_calls_total")))
+                .andExpect(content().string(containsString("viegym_ai_rollout_decisions_total")))
+                .andExpect(content().string(containsString("viegym_ai_provider_duration_seconds_bucket")));
     }
 
     @Test

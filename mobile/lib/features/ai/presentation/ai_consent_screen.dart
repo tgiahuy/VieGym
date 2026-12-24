@@ -29,7 +29,7 @@ class AiConsentScreen extends ConsumerWidget {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Kiểm soát cách VieGym AI sử dụng dữ liệu của bạn để đưa ra các đề xuất luyện tập và phục hồi.',
+            'Kiểm soát cách VieGym AI sử dụng dữ liệu của bạn để đề xuất luyện tập, dinh dưỡng và phục hồi.',
             style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
           ),
           const SizedBox(height: 18),
@@ -56,7 +56,7 @@ class AiConsentScreen extends ConsumerWidget {
                 style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
               ),
               subtitle: const Text(
-                'Cho phép AI đọc mục tiêu, thiết bị và mức phục hồi cơ bắp của bạn.',
+                'Cho phép sử dụng hồ sơ sức khỏe, mục tiêu, lịch sử tập/ăn và sở thích của bạn.',
                 style: TextStyle(fontSize: 12),
               ),
               activeThumbColor: AppColors.aiAccent,
@@ -122,7 +122,8 @@ class AiConsentScreen extends ConsumerWidget {
                   Text(
                     '• AI tự động điều chỉnh bài tập theo thiết bị hiện có của bạn.\n'
                     '• Tránh các nhóm cơ chưa hồi phục hoàn toàn.\n'
-                    '• Tính toán số rep, hiệp và mức tạ phù hợp với trình độ.',
+                    '• Lọc theo dị ứng, món không thích và chấn thương đã khai báo.\n'
+                    '• Điều chỉnh bài tập và dinh dưỡng theo mục tiêu hiện tại.',
                     style: TextStyle(fontSize: 12, height: 1.5),
                   ),
                 ],
@@ -159,7 +160,7 @@ class AiConsentScreen extends ConsumerWidget {
                   ),
                   SizedBox(height: 8),
                   Text(
-                    'AI sẽ chỉ tạo các buổi tập theo giáo án tiêu chuẩn cơ bản. Mọi thông tin sức khỏe, mức phục hồi cơ và cấu hình thiết bị cá nhân sẽ được ẩn hoàn toàn.',
+                    'Các yêu cầu mới chỉ dùng kiến thức và danh mục chung, không gửi hồ sơ hoặc lịch sử cá nhân tới AI. Kế hoạch tổng quát không xét dị ứng hay chấn thương của bạn, vì vậy hãy tự kiểm tra trước khi áp dụng.',
                     style: TextStyle(
                       fontSize: 12,
                       color: AppColors.textSecondary,
@@ -189,7 +190,7 @@ class AiConsentScreen extends ConsumerWidget {
                       ),
                       SizedBox(width: 8),
                       Text(
-                        'Cam kết an toàn dữ liệu VieGym',
+                        'Dữ liệu nào được sử dụng?',
                         style: TextStyle(
                           fontWeight: FontWeight.w800,
                           fontSize: 13,
@@ -199,7 +200,8 @@ class AiConsentScreen extends ConsumerWidget {
                   ),
                   SizedBox(height: 6),
                   Text(
-                    'Dữ liệu của bạn được bảo mật nghiêm ngặt và chỉ phục vụ cho việc tính toán luyện tập cá nhân. Bạn có thể thay đổi tùy chọn này bất cứ lúc nào.',
+                    'Khi bật, VieGym có thể sử dụng BMI/BMR/TDEE, mục tiêu, thiết bị, chấn thương, sở thích, lịch sử tập luyện, dinh dưỡng và trò chuyện. Chỉ ngữ cảnh cần thiết, không gồm họ tên, email, mật khẩu hay token, được gửi tới Google Gemini để tạo phản hồi.\n\n'
+                    'Bạn có thể tắt bất cứ lúc nào. Việc tắt áp dụng ngay cho yêu cầu mới; snapshot ngữ cảnh tạm thời hết hạn sau tối đa 7 ngày và được hệ thống tự xóa. Lịch sử trò chuyện đã tạo vẫn hiển thị trong VieGym.',
                     style: TextStyle(
                       fontSize: 12,
                       color: AppColors.textSecondary,

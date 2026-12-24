@@ -45,6 +45,18 @@ public class HealthProfile {
     @Column(name = "current_weight_kg", nullable = false, precision = 6, scale = 2)
     private BigDecimal currentWeightKg;
 
+    @Column(name = "target_weight_kg", nullable = false, precision = 6, scale = 2)
+    private BigDecimal targetWeightKg;
+
+    @Column(name = "workout_days_per_week", nullable = false)
+    private int workoutDaysPerWeek;
+
+    @Column(name = "session_duration_minutes", nullable = false)
+    private int sessionDurationMinutes;
+
+    @Column(name = "roadmap_weeks", nullable = false)
+    private int roadmapWeeks;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "activity_level", nullable = false, length = 20)
     private ActivityLevel activityLevel;
@@ -92,12 +104,50 @@ public class HealthProfile {
             TrainingExperience trainingExperience,
             HealthCalculationResult calculation,
             OffsetDateTime now) {
+        this(
+                user,
+                dateOfBirth,
+                gender,
+                calculationSex,
+                heightCm,
+                currentWeightKg,
+                currentWeightKg,
+                activityLevel,
+                fitnessGoal,
+                trainingExperience,
+                4,
+                60,
+                8,
+                calculation,
+                now);
+    }
+
+    public HealthProfile(
+            User user,
+            LocalDate dateOfBirth,
+            Gender gender,
+            CalculationSex calculationSex,
+            BigDecimal heightCm,
+            BigDecimal currentWeightKg,
+            BigDecimal targetWeightKg,
+            ActivityLevel activityLevel,
+            FitnessGoal fitnessGoal,
+            TrainingExperience trainingExperience,
+            int workoutDaysPerWeek,
+            int sessionDurationMinutes,
+            int roadmapWeeks,
+            HealthCalculationResult calculation,
+            OffsetDateTime now) {
         this.user = user;
         this.dateOfBirth = dateOfBirth;
         this.gender = gender;
         this.calculationSex = calculationSex;
         this.heightCm = heightCm;
         this.currentWeightKg = currentWeightKg;
+        this.targetWeightKg = targetWeightKg;
+        this.workoutDaysPerWeek = workoutDaysPerWeek;
+        this.sessionDurationMinutes = sessionDurationMinutes;
+        this.roadmapWeeks = roadmapWeeks;
         this.activityLevel = activityLevel;
         this.fitnessGoal = fitnessGoal;
         this.trainingExperience = trainingExperience;
@@ -136,6 +186,22 @@ public class HealthProfile {
 
     public BigDecimal currentWeightKg() {
         return currentWeightKg;
+    }
+
+    public BigDecimal targetWeightKg() {
+        return targetWeightKg;
+    }
+
+    public int workoutDaysPerWeek() {
+        return workoutDaysPerWeek;
+    }
+
+    public int sessionDurationMinutes() {
+        return sessionDurationMinutes;
+    }
+
+    public int roadmapWeeks() {
+        return roadmapWeeks;
     }
 
     public ActivityLevel activityLevel() {
@@ -178,6 +244,10 @@ public class HealthProfile {
             ActivityLevel activityLevel,
             FitnessGoal fitnessGoal,
             TrainingExperience trainingExperience,
+            BigDecimal targetWeightKg,
+            int workoutDaysPerWeek,
+            int sessionDurationMinutes,
+            int roadmapWeeks,
             HealthCalculationResult calculation,
             OffsetDateTime now) {
         this.dateOfBirth = dateOfBirth;
@@ -187,6 +257,10 @@ public class HealthProfile {
         this.activityLevel = activityLevel;
         this.fitnessGoal = fitnessGoal;
         this.trainingExperience = trainingExperience;
+        this.targetWeightKg = targetWeightKg;
+        this.workoutDaysPerWeek = workoutDaysPerWeek;
+        this.sessionDurationMinutes = sessionDurationMinutes;
+        this.roadmapWeeks = roadmapWeeks;
         this.bmi = calculation.bmi();
         this.bmrKcal = calculation.bmrKcal();
         this.tdeeKcal = calculation.tdeeKcal();

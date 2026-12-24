@@ -16,6 +16,8 @@ import 'package:viegym/features/auth/presentation/welcome_screen.dart';
 import 'package:viegym/features/dashboard/presentation/dashboard_screen.dart';
 import 'package:viegym/features/onboarding/application/health_profile_controller.dart';
 import 'package:viegym/features/onboarding/data/equipment_catalog.dart';
+import 'package:viegym/features/onboarding/data/health_profile_repository.dart';
+import 'package:viegym/features/onboarding/data/onboarding_draft_storage.dart';
 import 'package:viegym/features/onboarding/domain/user_profile_models.dart';
 import 'package:viegym/features/onboarding/presentation/equipment_onboarding_screen.dart';
 import 'package:viegym/features/onboarding/presentation/health_profile_onboarding_screen.dart';
@@ -1158,7 +1160,17 @@ void main() {
         );
 
         await tester.pumpWidget(
-          ProviderScope(child: MaterialApp.router(routerConfig: router)),
+          ProviderScope(
+            overrides: [
+              healthProfileRepositoryProvider.overrideWithValue(
+                _SuccessfulHealthProfileRepository(),
+              ),
+              onboardingDraftStorageProvider.overrideWithValue(
+                _MemoryOnboardingDraftStorage(),
+              ),
+            ],
+            child: MaterialApp.router(routerConfig: router),
+          ),
         );
         await tester.pumpAndSettle();
 
@@ -1181,7 +1193,8 @@ void main() {
 
         // Tap 'Hoàn tất & Bắt đầu'
         await tester.tap(find.text('Hoàn tất & Bắt đầu'));
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
 
         expect(find.text('Home Target Screen'), findsOneWidget);
       },
@@ -1311,4 +1324,33 @@ class _TestHealthProfileNotifier extends HealthProfileController {
 class _ActiveBypassNotifier extends DevBypassAuthNotifier {
   @override
   bool build() => true;
+}
+
+class _SuccessfulHealthProfileRepository implements HealthProfileRepository {
+  @override
+  Future<HealthProfile> createProfile(HealthProfile profile) async => profile;
+
+  @override
+  Future<HealthProfile?> getProfile() async => null;
+
+  @override
+  Future<void> saveEquipmentPreferences(Set<String> selectedLocalIds) async {}
+
+  @override
+  Future<HealthProfile> updateProfile(HealthProfile profile) async => profile;
+}
+
+class _MemoryOnboardingDraftStorage extends OnboardingDraftStorage {
+  OnboardingDraft? draft;
+
+  @override
+  Future<void> clear(String accountKey) async => draft = null;
+
+  @override
+  Future<OnboardingDraft?> load(String accountKey) async => draft;
+
+  @override
+  Future<void> save(String accountKey, OnboardingDraft draft) async {
+    this.draft = draft;
+  }
 }

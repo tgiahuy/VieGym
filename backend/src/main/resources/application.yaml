@@ -40,7 +40,11 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: ${MANAGEMENT_WEB_EXPOSURE:health,info}
+  metrics:
+    distribution:
+      percentiles-histogram:
+        viegym.ai.provider.duration: true
   endpoint:
     health:
       probes:
@@ -85,3 +89,17 @@ admin:
     enabled: ${ADMIN_BOOTSTRAP_ENABLED:false}
     email: ${ADMIN_BOOTSTRAP_EMAIL:}
     password: ${ADMIN_BOOTSTRAP_PASSWORD:}
+
+ai:
+  features:
+    context-v2-enabled: ${AI_CONTEXT_V2_ENABLED:false}
+    context-v2-shadow-enabled: ${AI_CONTEXT_V2_SHADOW_ENABLED:false}
+    readiness-enabled: ${AI_READINESS_ENABLED:false}
+    structured-chat-enabled: ${AI_CHAT_STRUCTURED_OUTPUT_ENABLED:false}
+    workout-ranking-v2-enabled: ${AI_WORKOUT_RANKING_V2_ENABLED:false}
+    adaptive-workout-plan-v2-enabled: ${AI_ADAPTIVE_WORKOUT_PLAN_V2_ENABLED:false}
+    nutrition-adaptation-enabled: ${AI_NUTRITION_ADAPTATION_ENABLED:false}
+    rollout-percentage: ${AI_PERSONALIZATION_ROLLOUT_PERCENTAGE:100}
+  generation:
+    daily-recommendations-per-day: ${AI_DAILY_RECOMMENDATIONS_PER_DAY:3}
+    plans-per-day: ${AI_PLAN_GENERATIONS_PER_DAY:10}

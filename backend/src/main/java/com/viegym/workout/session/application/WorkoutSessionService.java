@@ -247,6 +247,9 @@ public class WorkoutSessionService {
         long rawDuration =
                 Math.max(0, Duration.between(session.startedAt().toInstant(), now).toSeconds());
         int actualDurationSeconds = Math.max(0, (int) rawDuration - totalPause);
+        if (request != null && request.durationSeconds() != null) {
+            actualDurationSeconds = Math.max(0, Math.min(request.durationSeconds(), 24 * 60 * 60));
+        }
 
         // Compute set & exercise volumes
         BigDecimal totalVolume = BigDecimal.ZERO;
@@ -383,6 +386,10 @@ public class WorkoutSessionService {
                 finalVolume,
                 workoutLogId);
 
+        if (request != null && request.exercises() != null && !request.exercises().isEmpty()) {
+            replaceScheduleSnapshot(session.scheduleId(), request.exercises());
+        }
+
         // Finish session & schedule
         jdbc.update(
                 "update workout_sessions set status = 'COMPLETED', finished_at = ?, total_paused_seconds = ?, updated_at = now() where id = ?",
@@ -397,6 +404,35 @@ public class WorkoutSessionService {
 
         return new FinishSessionResponse(
                 workoutLogId, sessionId, actualDurationSeconds, finalVolume.doubleValue(), newPrs);
+    }
+
+    private void replaceScheduleSnapshot(
+            Long scheduleId, List<FinishExerciseLogRequest> exercises) {
+        jdbc.update(
+                "delete from workout_schedule_exercises where workout_schedule_id = ?", scheduleId);
+        for (FinishExerciseLogRequest exercise : exercises) {
+            List<FinishSetLogRequest> sets = exercise.sets() == null ? List.of() : exercise.sets();
+            int repsMin =
+                    sets.stream()
+                            .map(FinishSetLogRequest::reps)
+                            .filter(reps -> reps != null && reps > 0)
+                            .min(Integer::compareTo)
+                            .orElse(10);
+            int repsMax =
+                    sets.stream()
+                            .map(FinishSetLogRequest::reps)
+                            .filter(reps -> reps != null && reps > 0)
+                            .max(Integer::compareTo)
+                            .orElse(repsMin);
+            jdbc.update(
+                    "insert into workout_schedule_exercises (workout_schedule_id, exercise_id, exercise_name_snapshot, sort_order, target_sets, target_reps_min, target_reps_max, rest_seconds) select ?, e.id, e.name, ?, ?, ?, ?, 60 from exercises e where e.id = ?",
+                    scheduleId,
+                    exercise.sortOrder(),
+                    Math.max(1, sets.size()),
+                    repsMin,
+                    repsMax,
+                    exercise.exerciseId());
+        }
     }
 
     @Transactional

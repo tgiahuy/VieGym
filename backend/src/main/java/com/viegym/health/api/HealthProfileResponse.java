@@ -27,7 +27,42 @@ public record HealthProfileResponse(
             FitnessGoal fitnessGoal,
             TrainingExperience trainingExperience,
             String calculationVersion,
-            OffsetDateTime calculatedAt) {}
+            OffsetDateTime calculatedAt,
+            String nickname,
+            BigDecimal targetWeightKg,
+            int workoutDaysPerWeek,
+            int sessionDurationMinutes,
+            int roadmapWeeks) {
+
+        public Profile(
+                LocalDate dateOfBirth,
+                Gender gender,
+                CalculationSex calculationSex,
+                BigDecimal heightCm,
+                BigDecimal currentWeightKg,
+                ActivityLevel activityLevel,
+                FitnessGoal fitnessGoal,
+                TrainingExperience trainingExperience,
+                String calculationVersion,
+                OffsetDateTime calculatedAt) {
+            this(
+                    dateOfBirth,
+                    gender,
+                    calculationSex,
+                    heightCm,
+                    currentWeightKg,
+                    activityLevel,
+                    fitnessGoal,
+                    trainingExperience,
+                    calculationVersion,
+                    calculatedAt,
+                    "",
+                    currentWeightKg,
+                    4,
+                    60,
+                    8);
+        }
+    }
 
     public record Metrics(BigDecimal bmi, BigDecimal bmrKcal, BigDecimal tdeeKcal) {}
 

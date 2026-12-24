@@ -1,9 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/network/api_error_handler.dart';
+import '../../auth/application/auth_controller.dart';
 import '../../workout/application/workout_session_controller.dart';
 import '../../workout/data/exercise_catalog.dart';
 import '../data/ai_repository.dart';
 import '../domain/ai_models.dart';
+import '../domain/ai_plan_models.dart';
 
 final mealCaloriesAddedProvider = NotifierProvider<MealCaloriesController, int>(
   MealCaloriesController.new,
@@ -22,10 +25,22 @@ final aiCoachProvider = NotifierProvider<AiCoachController, AiCoachState>(
 
 class AiCoachController extends Notifier<AiCoachState> {
   int? _conversationId;
+  String? _accountId;
+  int _accountEpoch = 0;
 
   @override
   AiCoachState build() {
-    Future<void>.microtask(refreshRecommendations);
+    final accountId = ref.watch(
+      authProvider.select(
+        (auth) => auth.isAuthenticated ? auth.user?.id : null,
+      ),
+    );
+    if (_accountId != accountId) {
+      _accountId = accountId;
+      _conversationId = null;
+      _accountEpoch++;
+    }
+    if (accountId != null) Future<void>.microtask(refreshRecommendations);
     return const AiCoachState(
       messages: [
         AiChatMessage(
@@ -39,18 +54,20 @@ class AiCoachController extends Notifier<AiCoachState> {
   }
 
   Future<void> refreshRecommendations() async {
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
     state = state.copyWith(isLoadingRecommendations: true, clearError: true);
     try {
       final recommendations = await ref
           .read(aiRepositoryProvider)
           .getDailyRecommendations();
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(
         recommendations: recommendations,
         isLoadingRecommendations: false,
       );
     } catch (_) {
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(
         recommendations: const [],
         isLoadingRecommendations: false,
@@ -60,22 +77,31 @@ class AiCoachController extends Notifier<AiCoachState> {
   }
 
   Future<void> generateRecommendations() async {
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
     state = state.copyWith(isLoadingRecommendations: true, clearError: true);
     try {
       final recommendations = await ref
           .read(aiRepositoryProvider)
           .generateDailyRecommendations();
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(
         recommendations: recommendations,
         isLoadingRecommendations: false,
       );
-    } catch (_) {
-      if (!ref.mounted) return;
+    } catch (error) {
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
+      final apiError = ApiErrorHandler.parse(error);
+      final message = switch (apiError.code) {
+        'AI_CONSENT_REQUIRED' =>
+          'Hãy bật quyền cá nhân hóa AI trước khi tạo đề xuất.',
+        'DAILY_GENERATION_LIMIT_REACHED' =>
+          'Bạn đã dùng hết lượt tạo đề xuất hôm nay. Có thể tăng giới hạn trong cấu hình môi trường kiểm thử.',
+        _ => 'Không thể tạo đề xuất: ${apiError.message}',
+      };
       state = state.copyWith(
         isLoadingRecommendations: false,
-        errorMessage:
-            'Không thể tạo đề xuất. Hãy kiểm tra quyền cá nhân hóa AI.',
+        errorMessage: message,
       );
     }
   }
@@ -88,14 +114,16 @@ class AiCoachController extends Notifier<AiCoachState> {
         recommendation.status != ProposalStatus.pending) {
       return;
     }
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
     try {
       await ref.read(aiRepositoryProvider).apply(recommendation);
     } catch (_) {
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(errorMessage: 'Áp dụng đề xuất thất bại.');
       return;
     }
-    if (!ref.mounted) return;
+    if (!_isAccountCurrent(accountId, accountEpoch)) return;
     final updated = state.recommendations.map((r) {
       if (r.id != id) return r;
       return r.copyWith(status: ProposalStatus.applied);
@@ -103,7 +131,11 @@ class AiCoachController extends Notifier<AiCoachState> {
     state = state.copyWith(recommendations: updated);
   }
 
-  Future<void> dismissRecommendation(String id) async {
+  Future<void> dismissRecommendation(
+    String id, {
+    String? reason,
+    String? feedback,
+  }) async {
     final recommendation = state.recommendations
         .where((item) => item.id == id)
         .firstOrNull;
@@ -111,14 +143,25 @@ class AiCoachController extends Notifier<AiCoachState> {
         recommendation.status != ProposalStatus.pending) {
       return;
     }
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
     try {
-      await ref.read(aiRepositoryProvider).dismiss(recommendation);
+      final repository = ref.read(aiRepositoryProvider);
+      if (reason == null) {
+        await repository.dismiss(recommendation, feedback: feedback);
+      } else {
+        await repository.dismissWithReason(
+          recommendation,
+          reason: reason,
+          feedback: feedback,
+        );
+      }
     } catch (_) {
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(errorMessage: 'Bỏ qua đề xuất thất bại.');
       return;
     }
-    if (!ref.mounted) return;
+    if (!_isAccountCurrent(accountId, accountEpoch)) return;
     final updated = state.recommendations.map((r) {
       if (r.id != id) return r;
       return r.copyWith(status: ProposalStatus.dismissed);
@@ -129,6 +172,8 @@ class AiCoachController extends Notifier<AiCoachState> {
   Future<void> send(String rawText) async {
     final text = rawText.trim();
     if (text.isEmpty || state.isGenerating) return;
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
 
     final userMessage = AiChatMessage(
       id: 'user_${DateTime.now().microsecondsSinceEpoch}',
@@ -142,24 +187,73 @@ class AiCoachController extends Notifier<AiCoachState> {
     );
 
     try {
-      _conversationId ??=
-          (await ref
-                  .read(aiRepositoryProvider)
-                  .createConversation(title: text, personalized: true))
-              .id;
-      if (!ref.mounted) return;
+      if (_conversationId == null) {
+        final conversation = await ref
+            .read(aiRepositoryProvider)
+            .createConversation(title: text, personalized: true);
+        if (!_isAccountCurrent(accountId, accountEpoch)) return;
+        _conversationId = conversation.id;
+      }
       final exchange = await ref
           .read(aiRepositoryProvider)
           .sendMessage(_conversationId!, text);
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
+      var assistant = exchange.assistant;
+      String? proposalError;
+      try {
+        final workoutRequested =
+            _proposalIntent(_normalize(text)) == _ProposalIntent.workout;
+        final medicalRiskDisclosed = state.messages.any(
+          (message) =>
+              message.sender == AiMessageSender.user &&
+              _containsAny(_normalize(message.text), [
+                'dau nguc',
+                'kho tho',
+                'ngat',
+                'bat tinh',
+              ]),
+        );
+        final proposal =
+            assistant.safetyLevel == 'NORMAL' &&
+                assistant.assistantPayload?.safetyLevel != 'CAUTION' &&
+                assistant.assistantPayload?.safetyLevel != 'BLOCKED' &&
+                !(workoutRequested && medicalRiskDisclosed)
+            ? await _generateChatProposal(text)
+            : null;
+        if (!_isAccountCurrent(accountId, accountEpoch)) return;
+        if (proposal != null) {
+          assistant = assistant.copyWith(proposal: proposal);
+          final recommendationId = switch (proposal) {
+            MealProposal() => proposal.recommendationId,
+            WorkoutProposal() => proposal.recommendationId,
+            AlternativeExerciseProposal() => 0,
+          };
+          if (recommendationId > 0) {
+            await ref
+                .read(aiRepositoryProvider)
+                .linkMessageRecommendation(
+                  conversationId: _conversationId!,
+                  messageId: assistant.id,
+                  recommendationId: recommendationId,
+                );
+            if (!_isAccountCurrent(accountId, accountEpoch)) return;
+          }
+        }
+      } catch (error) {
+        final apiError = ApiErrorHandler.parse(error);
+        proposalError =
+            'AI đã trả lời nhưng chưa tạo được thẻ áp dụng: ${apiError.message}';
+      }
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       state = state.copyWith(
-        messages: [...state.messages, exchange.assistant],
+        messages: [...state.messages, assistant],
         isGenerating: false,
         effectiveMode: exchange.mode,
-        clearError: true,
+        errorMessage: proposalError,
+        clearError: proposalError == null,
       );
     } catch (_) {
-      if (!ref.mounted) return;
+      if (!_isAccountCurrent(accountId, accountEpoch)) return;
       // Offline we only answer what can be handled safely on-device (pain
       // safety guidance and catalog-based exercise swaps); anything else gets an
       // honest error with a retry instead of a canned "AI" answer.
@@ -182,6 +276,208 @@ class AiCoachController extends Notifier<AiCoachState> {
       );
     }
   }
+
+  bool _isAccountCurrent(String? accountId, int accountEpoch) {
+    if (!ref.mounted || _accountEpoch != accountEpoch) return false;
+    final auth = ref.read(authProvider);
+    final currentId = auth.isAuthenticated ? auth.user?.id : null;
+    return currentId == accountId;
+  }
+
+  Future<AiProposal?> _generateChatProposal(String rawText) async {
+    final text = _normalize(rawText);
+    final intent = _proposalIntent(text);
+    if (intent == _ProposalIntent.meal) {
+      final plan = await ref
+          .read(aiRepositoryProvider)
+          .generateMeals(
+            targetDate: DateTime.now(),
+            mealTypes: [_mealType(text)],
+            maxPrepTimeMinutes: _prepTime(text),
+            customPrompt: rawText,
+          );
+      if (plan.meals.isEmpty) return null;
+      return _mealProposal(plan.meals.first, plan.rationale);
+    }
+    if (intent == _ProposalIntent.workout) {
+      final plan = await ref
+          .read(aiRepositoryProvider)
+          .generateWorkout(
+            targetDate: DateTime.now(),
+            muscleCodes: _muscleCodes(text),
+            equipmentCodes: const [],
+            durationMinutes: _workoutDuration(text),
+            intensity: _intensity(text),
+          );
+      return _workoutProposal(plan);
+    }
+    return null;
+  }
+
+  static _ProposalIntent? _proposalIntent(String text) {
+    if (_containsAny(text, [
+      'bua an',
+      'bua sang',
+      'bua trua',
+      'bua toi',
+      'bua phu',
+      'thuc don',
+      'an gi',
+      'mon an',
+      'dinh duong',
+    ])) {
+      return _ProposalIntent.meal;
+    }
+    if (_containsAny(text, [
+      'buoi tap',
+      'bai tap',
+      'lich tap',
+      'giao an',
+      'tap gi',
+      'workout',
+      'full body',
+      'push day',
+      'pull day',
+      'leg day',
+    ])) {
+      return _ProposalIntent.workout;
+    }
+    return null;
+  }
+
+  static String _mealType(String text) {
+    if (_containsAny(text, ['bua sang', 'an sang'])) return 'BREAKFAST';
+    if (_containsAny(text, ['bua trua', 'an trua'])) return 'LUNCH';
+    if (_containsAny(text, ['bua toi', 'an toi'])) return 'DINNER';
+    if (_containsAny(text, ['bua phu', 'an vat', 'snack'])) return 'SNACK';
+    final hour = DateTime.now().hour;
+    if (hour < 10) return 'BREAKFAST';
+    if (hour < 14) return 'LUNCH';
+    if (hour < 19) return 'DINNER';
+    return 'SNACK';
+  }
+
+  static int? _prepTime(String text) {
+    if (!_containsAny(text, ['nhanh', 'chuan bi', 'nau'])) return null;
+    final minutes = _minutes(text);
+    return (minutes ?? 20).clamp(5, 180);
+  }
+
+  static int _workoutDuration(String text) =>
+      (_minutes(text) ?? 45).clamp(15, 120);
+
+  static int? _minutes(String text) {
+    final match = RegExp(r'(\d{1,3})\s*(?:phut|minute|min)').firstMatch(text);
+    return int.tryParse(match?.group(1) ?? '');
+  }
+
+  static String _intensity(String text) {
+    if (_containsAny(text, ['nhe', 'hoi phuc', 'de'])) return 'LIGHT';
+    if (_containsAny(text, ['nang', 'cuong do cao', 'hard'])) return 'HARD';
+    return 'MODERATE';
+  }
+
+  static List<String> _muscleCodes(String text) {
+    final codes = <String>[];
+    void add(String code, List<String> terms) {
+      if (_containsAny(text, terms)) codes.add(code);
+    }
+
+    add('CHEST', ['nguc', 'push day']);
+    add('SHOULDERS', ['vai', 'push day']);
+    add('TRICEPS', ['tay sau', 'push day']);
+    add('BICEPS', ['tay truoc', 'pull day']);
+    add('LATS', ['lung xo', 'xo', 'pull day']);
+    add('UPPER_BACK', ['lung tren']);
+    add('LOWER_BACK', ['lung duoi']);
+    if (text.contains('lung') &&
+        !codes.any((code) => code == 'LATS' || code.endsWith('BACK'))) {
+      codes.addAll(['LATS', 'UPPER_BACK']);
+    }
+    add('QUADRICEPS', ['dui truoc', 'chan', 'leg day']);
+    add('HAMSTRINGS', ['dui sau', 'chan', 'leg day']);
+    add('GLUTES', ['mong', 'chan', 'leg day']);
+    add('CALVES', ['bap chan']);
+    add('ABS', ['bung', 'core']);
+    return codes.toSet().toList();
+  }
+
+  static MealProposal _mealProposal(AiPlannedMeal meal, String rationale) {
+    final items = meal.items.isEmpty
+        ? [
+            MealProposalItem(
+              name: meal.dishName,
+              serving: '1 phần',
+              calories: meal.calories.round(),
+              protein: meal.protein,
+            ),
+          ]
+        : meal.items
+              .map(
+                (item) => MealProposalItem(
+                  name: item.name,
+                  serving: item.portion,
+                  calories: item.calories.round(),
+                  protein: item.protein,
+                ),
+              )
+              .toList();
+    return MealProposal(
+      id: 'meal_${meal.recommendationId}',
+      status: ProposalStatus.pending,
+      recommendationId: meal.recommendationId,
+      version: meal.version,
+      mealName: meal.dishName,
+      items: items,
+      reason: meal.coachingReason.trim().isNotEmpty
+          ? meal.coachingReason
+          : rationale,
+    );
+  }
+
+  static WorkoutProposal _workoutProposal(AiWorkoutPlan plan) {
+    final focus = plan.exercises
+        .map((exercise) => _muscleLabel(exercise.primaryMuscleCode))
+        .toSet()
+        .join(' • ');
+    return WorkoutProposal(
+      id: 'workout_${plan.recommendationId}',
+      status: ProposalStatus.pending,
+      recommendationId: plan.recommendationId,
+      version: plan.version,
+      workoutTitle: plan.planTitle,
+      focusArea: focus.isEmpty ? 'Toàn thân' : focus,
+      durationMinutes: plan.estimatedDurationMinutes,
+      items: plan.exercises
+          .map(
+            (exercise) => WorkoutProposalItem(
+              name: exercise.name,
+              targetMuscle: _muscleLabel(exercise.primaryMuscleCode),
+              setsReps:
+                  '${exercise.targetSets} × ${exercise.targetRepsMin}-${exercise.targetRepsMax}',
+              restSeconds: exercise.restSeconds,
+            ),
+          )
+          .toList(),
+      reason: plan.rationale,
+    );
+  }
+
+  static String _muscleLabel(String code) => switch (code) {
+    'CHEST' => 'Ngực',
+    'SHOULDERS' => 'Vai',
+    'TRICEPS' => 'Tay sau',
+    'BICEPS' => 'Tay trước',
+    'LATS' => 'Lưng xô',
+    'UPPER_BACK' => 'Lưng trên',
+    'LOWER_BACK' => 'Lưng dưới',
+    'QUADRICEPS' => 'Đùi trước',
+    'HAMSTRINGS' => 'Đùi sau',
+    'GLUTES' => 'Mông',
+    'CALVES' => 'Bắp chân',
+    'ABS' => 'Bụng',
+    _ => code,
+  };
 
   /// Re-sends the last message that failed because the AI Coach was unreachable.
   Future<void> retry() async {
@@ -356,28 +652,136 @@ class AiCoachController extends Notifier<AiCoachState> {
     state = state.copyWith(messages: messages);
   }
 
-  void applyMeal(String proposalId) {
-    _updateProposal(proposalId, (proposal) {
-      if (proposal is! MealProposal ||
-          proposal.status != ProposalStatus.pending) {
-        return proposal;
-      }
-      ref.read(mealCaloriesAddedProvider.notifier).add(proposal.totalCalories);
-      return proposal.copyWith(status: ProposalStatus.applied);
-    });
+  Future<bool> applyMeal(String proposalId) async {
+    final proposal = _proposalById(proposalId);
+    if (proposal is! MealProposal ||
+        proposal.status != ProposalStatus.pending) {
+      return false;
+    }
+    return _applyGeneratedProposal(proposal);
   }
 
-  void applyWorkout(String proposalId) {
-    _updateProposal(proposalId, (proposal) {
-      if (proposal is! WorkoutProposal ||
-          proposal.status != ProposalStatus.pending) {
-        return proposal;
-      }
-      return proposal.copyWith(status: ProposalStatus.applied);
-    });
+  Future<bool> applyWorkout(String proposalId) async {
+    final proposal = _proposalById(proposalId);
+    if (proposal is! WorkoutProposal ||
+        proposal.status != ProposalStatus.pending) {
+      return false;
+    }
+    return _applyGeneratedProposal(proposal);
   }
 
-  void dismissProposal(String proposalId) {
+  Future<bool> applyMealWithServingMultiplier(
+    String proposalId,
+    double servingMultiplier,
+  ) async {
+    final proposal = _proposalById(proposalId);
+    if (proposal is! MealProposal ||
+        proposal.status != ProposalStatus.pending) {
+      return false;
+    }
+    return _applyGeneratedProposal(
+      proposal,
+      editSummary: {'servingMultiplier': servingMultiplier},
+    );
+  }
+
+  Future<bool> applyWorkoutWithSets(String proposalId, int sets) async {
+    final proposal = _proposalById(proposalId);
+    if (proposal is! WorkoutProposal ||
+        proposal.status != ProposalStatus.pending) {
+      return false;
+    }
+    return _applyGeneratedProposal(
+      proposal,
+      editSummary: {'setsPerExercise': sets},
+    );
+  }
+
+  AiProposal? _proposalById(String proposalId) => state.messages
+      .map((message) => message.proposal)
+      .where((proposal) => proposal?.id == proposalId)
+      .firstOrNull;
+
+  Future<bool> _applyGeneratedProposal(
+    AiProposal proposal, {
+    Map<String, dynamic> editSummary = const {},
+  }) async {
+    if (state.applyingProposalId != null) return false;
+    final (recommendationId, version) = switch (proposal) {
+      MealProposal() => (proposal.recommendationId, proposal.version),
+      WorkoutProposal() => (proposal.recommendationId, proposal.version),
+      AlternativeExerciseProposal() => (0, 0),
+    };
+    if (recommendationId <= 0) return false;
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
+    state = state.copyWith(applyingProposalId: proposal.id, clearError: true);
+    try {
+      if (editSummary.isNotEmpty) {
+        await ref
+            .read(aiRepositoryProvider)
+            .applyEditedPlan(
+              recommendationId: recommendationId,
+              version: version,
+              editSummary: editSummary,
+            );
+      } else {
+        await ref
+            .read(aiRepositoryProvider)
+            .applyPlan(recommendationId: recommendationId, version: version);
+      }
+    } catch (error) {
+      if (!_isAccountCurrent(accountId, accountEpoch)) return false;
+      final apiError = ApiErrorHandler.parse(error);
+      state = state.copyWith(
+        clearApplyingProposal: true,
+        errorMessage: 'Không thể áp dụng đề xuất: ${apiError.message}',
+      );
+      return false;
+    }
+    if (!_isAccountCurrent(accountId, accountEpoch)) return false;
+    _updateProposal(proposal.id, (current) {
+      return switch (current) {
+        MealProposal() => current.copyWith(status: ProposalStatus.applied),
+        WorkoutProposal() => current.copyWith(status: ProposalStatus.applied),
+        AlternativeExerciseProposal() => current,
+      };
+    });
+    state = state.copyWith(clearApplyingProposal: true, clearError: true);
+    return true;
+  }
+
+  Future<bool> dismissProposal(String proposalId) async {
+    final current = _proposalById(proposalId);
+    if (current == null || current.status != ProposalStatus.pending) {
+      return false;
+    }
+    final accountId = _accountId;
+    final accountEpoch = _accountEpoch;
+    final (recommendationId, version) = switch (current) {
+      MealProposal() => (current.recommendationId, current.version),
+      WorkoutProposal() => (current.recommendationId, current.version),
+      AlternativeExerciseProposal() => (0, 0),
+    };
+    if (recommendationId > 0) {
+      try {
+        await ref
+            .read(aiRepositoryProvider)
+            .dismissPlan(
+              recommendationId: recommendationId,
+              version: version,
+              reason: 'NOT_RELEVANT',
+            );
+      } catch (error) {
+        if (!_isAccountCurrent(accountId, accountEpoch)) return false;
+        state = state.copyWith(
+          errorMessage:
+              'Không thể bỏ qua đề xuất: ${ApiErrorHandler.parse(error).message}',
+        );
+        return false;
+      }
+    }
+    if (!_isAccountCurrent(accountId, accountEpoch)) return false;
     _updateProposal(proposalId, (proposal) {
       return switch (proposal) {
         AlternativeExerciseProposal() => proposal.copyWith(
@@ -389,6 +793,8 @@ class AiCoachController extends Notifier<AiCoachState> {
         ),
       };
     });
+    state = state.copyWith(clearError: true);
+    return true;
   }
 
   void _updateProposal(String id, AiProposal Function(AiProposal) update) {
@@ -428,3 +834,5 @@ class AiCoachController extends Notifier<AiCoachState> {
     return output;
   }
 }
+
+enum _ProposalIntent { meal, workout }

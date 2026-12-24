@@ -6,6 +6,7 @@ public record WorkoutExerciseLogDto(
         Long id,
         Long exerciseId,
         String exerciseName,
+        String primaryMuscle,
         int sortOrder,
         Integer durationSeconds,
         Double exerciseVolumeKg,

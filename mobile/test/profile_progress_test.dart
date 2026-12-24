@@ -5,9 +5,12 @@ import 'package:viegym/features/profile/application/progress_controller.dart';
 import 'package:viegym/features/profile/presentation/equipment_preference_screen.dart';
 import 'package:viegym/features/profile/presentation/health_profile_edit_screen.dart';
 import 'package:viegym/features/profile/presentation/personal_records_screen.dart';
+import 'package:viegym/features/profile/presentation/personalized_schedule_archive_screen.dart';
 import 'package:viegym/features/profile/presentation/profile_screen.dart';
 import 'package:viegym/features/profile/presentation/progress_screen.dart';
 import 'package:viegym/features/profile/presentation/settings_screen.dart';
+import 'package:viegym/features/workout/application/workout_schedule_controller.dart';
+import 'package:viegym/features/workout/domain/workout_models.dart';
 
 void main() {
   group('ProgressController tests', () {
@@ -102,8 +105,108 @@ void main() {
         expect(find.text('Các giáo án'), findsOneWidget);
         expect(find.text('Bảo mật tài khoản'), findsOneWidget);
         expect(find.text('Cá nhân hóa AI theo hồ sơ'), findsOneWidget);
+        expect(find.text('Lịch trình đã được cá nhân hoá'), findsOneWidget);
         expect(find.text('Âm thanh đếm ngược nghỉ'), findsOneWidget);
         expect(find.text('Đăng xuất tài khoản'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'PersonalizedScheduleArchiveScreen shows only saved AI schedules',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container.read(workoutScheduleProvider.notifier).mergeAppliedSchedules(
+          const [
+            WorkoutScheduleItem(
+              id: 'server_903',
+              date: '2027-01-02',
+              time: '07:00',
+              title: 'Lộ trình AI tuần sau',
+              targetMuscles: 'Chân',
+              durationMinutes: 50,
+              sourceType: 'AI',
+              proposalId: 20,
+              proposalScope: 'ROADMAP',
+            ),
+            WorkoutScheduleItem(
+              id: 'server_901',
+              date: '2026-12-24',
+              time: '18:00',
+              title: 'Lộ trình AI tăng cơ',
+              targetMuscles: 'Ngực',
+              durationMinutes: 45,
+              sourceType: 'AI',
+              proposalId: 20,
+              proposalScope: 'ROADMAP',
+              plannedExercises: [
+                PlannedExercisePreview(
+                  name: 'Barbell Bench Press',
+                  setsReps: '4x8-12',
+                ),
+              ],
+            ),
+            WorkoutScheduleItem(
+              id: 'server_902',
+              date: '2026-12-25',
+              time: '18:00',
+              title: 'Lịch tập thủ công',
+              targetMuscles: 'Lưng',
+              durationMinutes: 45,
+            ),
+            WorkoutScheduleItem(
+              id: 'server_900',
+              date: '2026-12-20',
+              time: '18:00',
+              title: 'Lộ trình AI cũ',
+              targetMuscles: 'Vai',
+              durationMinutes: 45,
+              sourceType: 'AI',
+              proposalId: 19,
+              proposalScope: 'ROADMAP',
+            ),
+            WorkoutScheduleItem(
+              id: 'server_904',
+              date: '2026-12-23',
+              time: '07:00',
+              title: 'Gợi ý AI một ngày',
+              targetMuscles: 'Tay',
+              durationMinutes: 30,
+              sourceType: 'AI',
+              proposalId: 21,
+              proposalScope: 'ONE_DAY',
+            ),
+          ],
+          replaceMatchingDates: false,
+        );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(home: PersonalizedScheduleArchiveScreen()),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('Lịch trình đã được cá nhân hoá'), findsOneWidget);
+        expect(find.text('Lộ trình AI tăng cơ'), findsOneWidget);
+        expect(find.text('Lộ trình AI tuần sau'), findsOneWidget);
+        expect(find.text('Lịch tập thủ công'), findsNothing);
+        expect(find.text('Lộ trình AI cũ'), findsNothing);
+        expect(find.text('Gợi ý AI một ngày'), findsNothing);
+        expect(find.textContaining('2 sắp tới'), findsOneWidget);
+        expect(find.text('TUẦN 1'), findsOneWidget);
+        expect(find.text('TUẦN 2'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('Lộ trình AI tăng cơ')).dy,
+          lessThan(tester.getTopLeft(find.text('Lộ trình AI tuần sau')).dy),
+        );
       },
     );
 

@@ -105,6 +105,8 @@ class HealthProfileServiceTests {
 
         when(healthProfiles.findByUserId(userId)).thenReturn(Optional.of(profile));
         when(nutritionTargets.findByUserId(userId)).thenReturn(Optional.of(target));
+        when(userProfiles.findByUserId(userId))
+                .thenReturn(Optional.of(new UserProfile(user, "Athlete")));
 
         HealthProfileResponse response = service.get(userId);
 
@@ -113,6 +115,7 @@ class HealthProfileServiceTests {
         assertThat(response.profile().dateOfBirth()).isEqualTo(LocalDate.of(1995, 5, 20));
         assertThat(response.profile().heightCm()).isEqualByComparingTo("175.00");
         assertThat(response.profile().currentWeightKg()).isEqualByComparingTo("70.00");
+        assertThat(response.profile().nickname()).isEqualTo("Athlete");
         assertThat(response.metrics().bmi()).isNotNull();
         assertThat(response.nutritionTarget().caloriesKcal()).isNotNull();
     }

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:viegym/features/ai/data/ai_repository.dart';
+import 'package:viegym/features/auth/application/auth_controller.dart';
 import 'package:viegym/features/workout/application/workout_schedule_controller.dart';
 import 'package:viegym/features/workout/application/workout_session_controller.dart';
 import 'package:viegym/features/workout/data/exercise_catalog.dart';
@@ -30,6 +31,12 @@ class _FakePlanningRepository extends WorkoutSchedulePlanningRepository {
   bool personalProgramCreated = false;
   String? lastCreatedProgramName;
   List<AppliedWorkoutSchedule> schedules = const [];
+  List<PlannedExercisePreview>? replacedScheduleExercises;
+  bool createReplacedExisting = false;
+  bool applyReplacedExisting = false;
+  int? finishedScheduleId;
+  int? finishedDurationSeconds;
+  WorkoutSessionState? finishedSession;
 
   static const personal = WorkoutPlanSource(
     id: 10,
@@ -73,6 +80,32 @@ class _FakePlanningRepository extends WorkoutSchedulePlanningRepository {
     required DateTime from,
     required DateTime to,
   }) async => schedules;
+
+  @override
+  Future<AppliedWorkoutSchedule> replaceScheduleExercises({
+    required int scheduleId,
+    required List<PlannedExercisePreview> exercises,
+  }) async {
+    replacedScheduleExercises = exercises;
+    return AppliedWorkoutSchedule(
+      id: scheduleId,
+      date: DateTime.now(),
+      time: '18:00',
+      title: 'Buổi tập hôm nay',
+      plannedExercises: exercises,
+    );
+  }
+
+  @override
+  Future<void> finishWorkoutSession({
+    required int scheduleId,
+    required WorkoutSessionState session,
+    required int durationSeconds,
+  }) async {
+    finishedScheduleId = scheduleId;
+    finishedSession = session;
+    finishedDurationSeconds = durationSeconds;
+  }
 
   @override
   Future<WorkoutPlanSource> loadSourceDetail(WorkoutPlanSource source) async {
@@ -135,7 +168,9 @@ class _FakePlanningRepository extends WorkoutSchedulePlanningRepository {
   Future<ScheduleProposalView> createDirectProposal({
     required String sourceType,
     required List<ScheduleDraftDay> days,
+    bool replaceExisting = false,
   }) async {
+    createReplacedExisting = replaceExisting;
     submittedDirectDays = days;
     return ScheduleProposalView(
       id: 100,
@@ -156,7 +191,11 @@ class _FakePlanningRepository extends WorkoutSchedulePlanningRepository {
   }
 
   @override
-  Future<List<AppliedWorkoutSchedule>> applyProposal(int proposalId) async {
+  Future<List<AppliedWorkoutSchedule>> applyProposal(
+    int proposalId, {
+    bool replaceExisting = false,
+  }) async {
+    applyReplacedExisting = replaceExisting;
     final directDays = submittedDirectDays;
     if (directDays != null) {
       return directDays.indexed
@@ -252,6 +291,176 @@ void main() {
         (items.first as Map<String, dynamic>)['exercises'] as List<dynamic>;
     expect((exercises.first as Map<String, dynamic>)['exerciseId'], 321);
   });
+
+  test(
+    'multiweek direct proposal uses ROADMAP and resolves repeated exercises once',
+    () async {
+      final adapter = _PlanningApiAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final repository = WorkoutSchedulePlanningRepository(dio);
+      final exercise = ScheduleDraftExercise(
+        exercise: exerciseCatalog.first,
+        targetSets: 3,
+        targetRepsMin: 8,
+        targetRepsMax: 12,
+        restSeconds: 90,
+      );
+
+      await repository.createDirectProposal(
+        sourceType: 'AI',
+        days: [
+          ScheduleDraftDay(
+            date: DateTime(2099, 3, 2),
+            time: '17:30',
+            title: 'Week 1',
+            exercises: [exercise],
+          ),
+          ScheduleDraftDay(
+            date: DateTime(2099, 3, 9),
+            time: '17:30',
+            title: 'Week 2',
+            exercises: [exercise],
+          ),
+        ],
+      );
+
+      expect(adapter.proposalBody?['scope'], 'ROADMAP');
+      expect(adapter.exerciseSearchCount, 1);
+      expect(adapter.proposalBody?['items'], hasLength(2));
+    },
+  );
+
+  test(
+    'replacing schedule exercises persists the updated exercise count',
+    () async {
+      final adapter = _PlanningApiAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final repository = WorkoutSchedulePlanningRepository(dio);
+
+      final saved = await repository.replaceScheduleExercises(
+        scheduleId: 808,
+        exercises: const [
+          PlannedExercisePreview(name: 'Barbell Bench Press', setsReps: '3x10'),
+          PlannedExercisePreview(
+            name: 'Barbell Bench Press',
+            setsReps: '4x8-12',
+          ),
+        ],
+      );
+
+      expect(
+        adapter.replaceExercisesPath,
+        '/api/v1/workout-schedules/808/exercises',
+      );
+      final rows = adapter.replaceExercisesBody?['exercises'] as List<dynamic>;
+      expect(rows, hasLength(2));
+      expect((rows.last as Map<String, dynamic>)['targetSets'], 4);
+      expect((rows.last as Map<String, dynamic>)['targetRepsMin'], 8);
+      expect((rows.last as Map<String, dynamic>)['targetRepsMax'], 12);
+      expect(saved.plannedExercises, hasLength(2));
+    },
+  );
+
+  test('finishing a workout posts completed new exercise data', () async {
+    final adapter = _PlanningApiAdapter();
+    final dio = Dio()..httpClientAdapter = adapter;
+    final repository = WorkoutSchedulePlanningRepository(dio);
+    final exercise = exerciseCatalog.first;
+    final session = WorkoutSessionState(
+      id: 'server_808',
+      title: 'Chest Day',
+      exercises: [
+        SessionExercise(
+          exerciseId: exercise.id,
+          name: exercise.name,
+          primaryMuscle: exercise.primaryMuscle,
+          equipment: exercise.equipment,
+          targetSets: 1,
+          targetReps: 8,
+          weightKg: 50,
+        ),
+      ],
+      logs: {
+        exercise.id: const [
+          SetLog(number: 1, weightKg: 50, reps: 8, completed: true),
+        ],
+      },
+    );
+
+    await repository.finishWorkoutSession(
+      scheduleId: 808,
+      session: session,
+      durationSeconds: 1234,
+    );
+
+    expect(adapter.startedScheduleId, 808);
+    expect(adapter.finishedSessionId, 909);
+    expect(adapter.finishSessionBody?['durationSeconds'], 1234);
+    final exercises = adapter.finishSessionBody?['exercises'] as List<dynamic>;
+    expect(exercises, hasLength(1));
+    expect((exercises.single as Map<String, dynamic>)['exerciseId'], 321);
+  });
+
+  test(
+    'finishing uses the persisted server exercise id for AI snapshots',
+    () async {
+      final adapter = _PlanningApiAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final repository = WorkoutSchedulePlanningRepository(dio);
+      const sessionExerciseId = 'ai_snapshot_1';
+      final session = WorkoutSessionState(
+        id: 'server_808',
+        title: 'AI Day',
+        exercises: const [
+          SessionExercise(
+            exerciseId: sessionExerciseId,
+            name: 'Tên AI không có trong catalog cục bộ',
+            primaryMuscle: 'Ngực',
+            equipment: EquipmentType.bodyweight,
+            targetSets: 1,
+            targetReps: 12,
+            weightKg: 0,
+            serverExerciseId: 321,
+          ),
+        ],
+        logs: const {
+          sessionExerciseId: [
+            SetLog(number: 1, weightKg: 0, reps: 12, completed: true),
+          ],
+        },
+      );
+
+      await repository.finishWorkoutSession(
+        scheduleId: 808,
+        session: session,
+        durationSeconds: 900,
+      );
+
+      final exercises =
+          adapter.finishSessionBody?['exercises'] as List<dynamic>;
+      expect((exercises.single as Map<String, dynamic>)['exerciseId'], 321);
+      expect(adapter.exerciseSearchCount, 0);
+    },
+  );
+
+  test(
+    'manual logging can restore exercises from a cancelled past schedule',
+    () async {
+      final adapter = _PlanningApiAdapter();
+      final repository = WorkoutSchedulePlanningRepository(
+        Dio()..httpClientAdapter = adapter,
+      );
+
+      final schedules = await repository.loadCancelledSchedulesForDate(
+        DateTime(2026, 12, 22),
+      );
+
+      expect(schedules, hasLength(1));
+      expect(schedules.single.status, 'CANCELLED');
+      expect(schedules.single.plannedExercises.single.name, 'Archived Bench');
+      expect(schedules.single.plannedExercises.single.serverExerciseId, 321);
+    },
+  );
 
   testWidgets('schedule creator exposes all sources and configures a program', (
     tester,
@@ -769,6 +978,267 @@ void main() {
   );
 
   test(
+    'finishing a session persists newly added exercises to its server schedule',
+    () async {
+      final repository = _FakePlanningRepository();
+      final container = ProviderContainer(
+        overrides: [
+          workoutSchedulePlanningRepositoryProvider.overrideWithValue(
+            repository,
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final today = DateTime.now();
+      final todayStr =
+          '${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+      const initialExercise = PlannedExercisePreview(
+        name: 'Barbell Bench Press',
+        setsReps: '3x10',
+        primaryMuscle: 'Ngực',
+      );
+      final schedule = WorkoutScheduleItem(
+        id: 'server_808',
+        date: todayStr,
+        time: '18:00',
+        title: 'Buổi tập hôm nay',
+        targetMuscles: 'Ngực',
+        durationMinutes: 45,
+        status: ScheduleStatus.planned,
+        plannedExercises: const [initialExercise],
+      );
+      container.read(workoutScheduleProvider.notifier).mergeAppliedSchedules([
+        schedule,
+      ]);
+      container
+          .read(workoutSessionProvider.notifier)
+          .loadFromSchedule(schedule);
+      container
+          .read(workoutSessionProvider.notifier)
+          .addExercise(findExercise('ex_pec_deck_fly')!);
+
+      final session = container.read(workoutSessionProvider);
+      await container
+          .read(workoutScheduleProvider.notifier)
+          .persistSessionExercises(session);
+
+      expect(repository.replacedScheduleExercises, hasLength(2));
+      final saved = container
+          .read(workoutScheduleProvider)
+          .schedules
+          .singleWhere((item) => item.id == 'server_808');
+      expect(saved.plannedExercises, hasLength(2));
+    },
+  );
+
+  test(
+    'completed session is persisted and its server schedule becomes completed',
+    () async {
+      final repository = _FakePlanningRepository();
+      final container = ProviderContainer(
+        overrides: [
+          workoutSchedulePlanningRepositoryProvider.overrideWithValue(
+            repository,
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(authProvider.notifier).devBypassLogin();
+
+      final now = DateTime.now();
+      final today =
+          '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+      const preview = PlannedExercisePreview(
+        name: 'Barbell Bench Press',
+        setsReps: '1x8',
+        primaryMuscle: 'Ngực',
+      );
+      final schedule = WorkoutScheduleItem(
+        id: 'server_808',
+        date: today,
+        time: '18:00',
+        title: 'Chest Day',
+        targetMuscles: 'Ngực',
+        durationMinutes: 45,
+        status: ScheduleStatus.planned,
+        plannedExercises: const [preview],
+      );
+      container.read(workoutScheduleProvider.notifier).mergeAppliedSchedules([
+        schedule,
+      ]);
+      final sessionController = container.read(workoutSessionProvider.notifier);
+      sessionController.updateSet(
+        exerciseId: container
+            .read(workoutSessionProvider)
+            .exercises
+            .first
+            .exerciseId,
+        setIndex: 0,
+        completed: true,
+      );
+
+      final savedId = await container
+          .read(workoutScheduleProvider.notifier)
+          .persistCompletedSession(
+            container.read(workoutSessionProvider),
+            durationSeconds: 1800,
+          );
+
+      expect(savedId, 'server_808');
+      expect(repository.finishedScheduleId, 808);
+      expect(repository.finishedDurationSeconds, 1800);
+      expect(repository.finishedSession?.completedSets, 1);
+      expect(
+        container
+            .read(workoutScheduleProvider)
+            .schedules
+            .singleWhere((item) => item.id == 'server_808')
+            .status,
+        ScheduleStatus.completed,
+      );
+    },
+  );
+
+  test(
+    'a completed past schedule is persisted against its original date',
+    () async {
+      final repository = _FakePlanningRepository();
+      final container = ProviderContainer(
+        overrides: [
+          workoutSchedulePlanningRepositoryProvider.overrideWithValue(
+            repository,
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(authProvider.notifier).devBypassLogin();
+
+      final yesterday = DateTime.now().subtract(const Duration(days: 1));
+      final date =
+          '${yesterday.year}-${yesterday.month.toString().padLeft(2, '0')}-${yesterday.day.toString().padLeft(2, '0')}';
+      const exerciseId = 'past_bench';
+      final schedule = WorkoutScheduleItem(
+        id: 'server_808',
+        date: date,
+        time: '18:00',
+        title: 'Buổi tập hôm qua',
+        targetMuscles: 'Ngực',
+        durationMinutes: 45,
+        plannedExercises: const [
+          PlannedExercisePreview(
+            name: 'Barbell Bench Press',
+            setsReps: '1x8',
+            primaryMuscle: 'Ngực',
+            serverExerciseId: 321,
+          ),
+        ],
+      );
+      container.read(workoutScheduleProvider.notifier).mergeAppliedSchedules([
+        schedule,
+      ]);
+      final session = WorkoutSessionState(
+        id: schedule.id,
+        title: schedule.title,
+        exercises: const [
+          SessionExercise(
+            exerciseId: exerciseId,
+            name: 'Barbell Bench Press',
+            primaryMuscle: 'Ngực',
+            equipment: EquipmentType.barbell,
+            targetSets: 1,
+            targetReps: 8,
+            weightKg: 50,
+            serverExerciseId: 321,
+          ),
+        ],
+        logs: const {
+          exerciseId: [
+            SetLog(number: 1, weightKg: 50, reps: 8, completed: true),
+          ],
+        },
+      );
+
+      final savedId = await container
+          .read(workoutScheduleProvider.notifier)
+          .persistCompletedSession(
+            session,
+            durationSeconds: 1800,
+            workoutDate: date,
+          );
+
+      expect(savedId, 'server_808');
+      expect(repository.finishedScheduleId, 808);
+      expect(
+        container
+            .read(workoutScheduleProvider)
+            .schedules
+            .singleWhere((item) => item.id == 'server_808')
+            .status,
+        ScheduleStatus.completed,
+      );
+    },
+  );
+
+  test(
+    'manual past log reuses a server exercise id when its AI name is not local',
+    () async {
+      final repository = _FakePlanningRepository();
+      final container = ProviderContainer(
+        overrides: [
+          workoutSchedulePlanningRepositoryProvider.overrideWithValue(
+            repository,
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(authProvider.notifier).devBypassLogin();
+
+      final yesterday = DateTime.now().subtract(const Duration(days: 1));
+      final date =
+          '${yesterday.year}-${yesterday.month.toString().padLeft(2, '0')}-${yesterday.day.toString().padLeft(2, '0')}';
+      const exerciseId = 'archived_ai_exercise';
+      final session = WorkoutSessionState(
+        id: 'manual_log_$date',
+        title: 'Buổi tập AI cũ',
+        exercises: const [
+          SessionExercise(
+            exerciseId: exerciseId,
+            name: 'Tên bài AI không có trong catalog cục bộ',
+            primaryMuscle: 'Ngực',
+            equipment: EquipmentType.machine,
+            targetSets: 1,
+            targetReps: 10,
+            weightKg: 25,
+            serverExerciseId: 321,
+          ),
+        ],
+        logs: const {
+          exerciseId: [
+            SetLog(number: 1, weightKg: 25, reps: 10, completed: true),
+          ],
+        },
+      );
+
+      final savedId = await container
+          .read(workoutScheduleProvider.notifier)
+          .persistCompletedSession(
+            session,
+            durationSeconds: 1200,
+            workoutDate: date,
+          );
+
+      expect(savedId, 'server_600');
+      expect(repository.submittedDirectDays, hasLength(1));
+      expect(
+        repository.submittedDirectDays!.single.exercises.single.exercise.id,
+        'ex_321',
+      );
+      expect(repository.finishedScheduleId, 600);
+    },
+  );
+
+  test(
     'server schedule refresh retains exercise names and primary muscles',
     () async {
       final repository = _FakePlanningRepository();
@@ -811,6 +1281,53 @@ void main() {
           .singleWhere((item) => item.id == 'server_809');
       expect(schedule.plannedExercises.single.name, 'Goblet Squat');
       expect(schedule.targetMuscles, 'Đùi trước');
+    },
+  );
+
+  test(
+    'replacing personalized schedules removes old planned AI sessions only',
+    () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final controller = container.read(workoutScheduleProvider.notifier);
+      controller.mergeAppliedSchedules(const [
+        WorkoutScheduleItem(
+          id: 'server_700',
+          date: '2099-01-01',
+          time: '18:00',
+          title: 'Old planned AI',
+          targetMuscles: 'Ngực',
+          durationMinutes: 45,
+          sourceType: 'AI',
+        ),
+        WorkoutScheduleItem(
+          id: 'server_701',
+          date: '2098-12-20',
+          time: '18:00',
+          title: 'Completed AI history',
+          targetMuscles: 'Lưng',
+          durationMinutes: 45,
+          sourceType: 'AI',
+          status: ScheduleStatus.completed,
+        ),
+      ], replaceMatchingDates: false);
+
+      controller.replacePersonalizedSchedules(const [
+        WorkoutScheduleItem(
+          id: 'server_800',
+          date: '2099-01-01',
+          time: '19:00',
+          title: 'New personalized AI',
+          targetMuscles: 'Toàn thân',
+          durationMinutes: 60,
+          sourceType: 'AI',
+        ),
+      ]);
+
+      final schedules = container.read(workoutScheduleProvider).schedules;
+      expect(schedules.any((item) => item.id == 'server_700'), isFalse);
+      expect(schedules.any((item) => item.id == 'server_701'), isTrue);
+      expect(schedules.any((item) => item.id == 'server_800'), isTrue);
     },
   );
 
@@ -936,9 +1453,14 @@ void main() {
       await tester.tap(find.text('Lưu vào nhật ký'));
       await tester.pumpAndSettle();
 
-      // Should have recorded workout completion into history
+      // An empty workout must not be recorded because it cannot contribute to
+      // history, volume, or muscle distribution.
       final history = container.read(workoutScheduleProvider).history;
-      expect(history.any((h) => h.date == pastDateStr), isTrue);
+      expect(history.any((h) => h.date == pastDateStr), isFalse);
+      expect(
+        find.text('Hãy thêm ít nhất một bài tập trước khi lưu.'),
+        findsOneWidget,
+      );
     },
   );
 
@@ -1513,8 +2035,14 @@ void main() {
 
 class _PlanningApiAdapter implements HttpClientAdapter {
   String? searchQuery;
+  int exerciseSearchCount = 0;
   Map<String, dynamic>? proposalBody;
   Map<String, dynamic>? programBody;
+  String? replaceExercisesPath;
+  Map<String, dynamic>? replaceExercisesBody;
+  int? startedScheduleId;
+  int? finishedSessionId;
+  Map<String, dynamic>? finishSessionBody;
 
   @override
   Future<ResponseBody> fetch(
@@ -1523,12 +2051,41 @@ class _PlanningApiAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.method == 'GET' && options.path == '/api/v1/exercises') {
+      exerciseSearchCount++;
       searchQuery = options.queryParameters['q'] as String?;
       return _jsonResponse(200, {
         'data': {
           'content': [
             {'id': 321, 'name': exerciseCatalog.first.name},
           ],
+        },
+      });
+    }
+    if (options.method == 'GET' &&
+        options.path == '/api/v1/workout-schedules') {
+      return _jsonResponse(200, {
+        'data': {
+          'content': [
+            {
+              'id': 115,
+              'scheduledDate': '2026-12-22',
+              'scheduledTime': '18:00:00',
+              'title': 'Archived upper day',
+              'status': 'CANCELLED',
+              'sourceType': 'AI',
+              'exercises': [
+                {
+                  'exerciseId': 321,
+                  'exerciseName': 'Archived Bench',
+                  'primaryMuscle': 'Cơ ngực',
+                  'targetSets': 3,
+                  'targetRepsMin': 10,
+                  'targetRepsMax': 10,
+                },
+              ],
+            },
+          ],
+          'totalPages': 1,
         },
       });
     }
@@ -1555,6 +2112,50 @@ class _PlanningApiAdapter implements HttpClientAdapter {
           'programType': programBody?['programType'] ?? 'CUSTOM',
           'totalDays': (programBody?['days'] as List?)?.length ?? 1,
           'sourceType': 'USER_PROGRAM',
+        },
+      });
+    }
+    final startMatch = RegExp(
+      r'^/api/v1/workout-sessions/(\d+)/start$',
+    ).firstMatch(options.path);
+    if (options.method == 'POST' && startMatch != null) {
+      startedScheduleId = int.parse(startMatch.group(1)!);
+      return _jsonResponse(201, {
+        'data': {'id': 909, 'workoutScheduleId': startedScheduleId},
+      });
+    }
+    final finishMatch = RegExp(
+      r'^/api/v1/workout-sessions/(\d+)/finish$',
+    ).firstMatch(options.path);
+    if (options.method == 'POST' && finishMatch != null) {
+      finishedSessionId = int.parse(finishMatch.group(1)!);
+      finishSessionBody = options.data as Map<String, dynamic>;
+      return _jsonResponse(200, {
+        'data': {'workoutLogId': 1001, 'sessionId': finishedSessionId},
+      });
+    }
+    if (options.method == 'PUT' &&
+        options.path == '/api/v1/workout-schedules/808/exercises') {
+      replaceExercisesPath = options.path;
+      replaceExercisesBody = options.data as Map<String, dynamic>;
+      final rows =
+          replaceExercisesBody?['exercises'] as List<dynamic>? ?? const [];
+      return _jsonResponse(200, {
+        'data': {
+          'id': 808,
+          'scheduledDate': '2099-03-02',
+          'scheduledTime': '18:00',
+          'title': 'Chest Day',
+          'status': 'PLANNED',
+          'exercises': rows.map((value) {
+            final row = value as Map<String, dynamic>;
+            return {
+              'exerciseName': 'Barbell Bench Press',
+              'targetSets': row['targetSets'],
+              'targetRepsMin': row['targetRepsMin'],
+              'targetRepsMax': row['targetRepsMax'],
+            };
+          }).toList(),
         },
       });
     }

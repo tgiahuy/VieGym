@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../profile/data/weight_log_repository.dart';
+import '../data/exercise_catalog.dart';
 import '../data/workout_schedule_planning_repository.dart';
 import '../domain/workout_models.dart';
 import 'workout_session_controller.dart';
@@ -72,8 +75,12 @@ class WorkoutScheduleState {
 }
 
 class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
+  int? lastFinishedWorkoutLogId;
+  Timer? _exerciseSyncDebounce;
+
   @override
   WorkoutScheduleState build() {
+    ref.onDispose(() => _exerciseSyncDebounce?.cancel());
     final now = DateTime.now();
     final todayStr = _formatDate(now);
 
@@ -383,8 +390,12 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
               !previous.isAuthenticated ||
               previous.user?.id != next.user?.id)) {
         state = state.copyWith(
-          schedules: state.schedules.where((s) => !s.id.startsWith('sch_')).toList(),
-          history: state.history.where((h) => !h.id.startsWith('hist_')).toList(),
+          schedules: state.schedules
+              .where((s) => !s.id.startsWith('sch_'))
+              .toList(),
+          history: state.history
+              .where((h) => !h.id.startsWith('hist_'))
+              .toList(),
         );
         syncCurrentPeriod();
       } else if (!next.isAuthenticated && previous?.isAuthenticated == true) {
@@ -462,7 +473,187 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
             : current.targetMuscles,
       );
       state = state.copyWith(schedules: updated);
+      _queuePersistScheduleExercises(current.id, previews);
     }
+  }
+
+  void _queuePersistScheduleExercises(
+    String scheduleId,
+    List<PlannedExercisePreview> exercises,
+  ) {
+    if (!ref.read(authProvider).isAuthenticated ||
+        !scheduleId.startsWith('server_')) {
+      return;
+    }
+    _exerciseSyncDebounce?.cancel();
+    _exerciseSyncDebounce = Timer(const Duration(milliseconds: 350), () {
+      unawaited(
+        _persistScheduleExercises(scheduleId, exercises).catchError((_) {}),
+      );
+    });
+  }
+
+  Future<void> _persistScheduleExercises(
+    String scheduleId,
+    List<PlannedExercisePreview> exercises,
+  ) async {
+    final serverId = int.tryParse(scheduleId.substring('server_'.length));
+    if (serverId == null || exercises.isEmpty) return;
+    final saved = await ref
+        .read(workoutSchedulePlanningRepositoryProvider)
+        .replaceScheduleExercises(scheduleId: serverId, exercises: exercises);
+    final index = state.schedules.indexWhere((item) => item.id == scheduleId);
+    if (index == -1) return;
+    final current = state.schedules[index];
+    final updated = [...state.schedules];
+    updated[index] = current.copyWith(
+      plannedExercises: saved.plannedExercises.isNotEmpty
+          ? saved.plannedExercises
+          : exercises,
+    );
+    state = state.copyWith(schedules: updated);
+  }
+
+  Future<void> persistSessionExercises(WorkoutSessionState session) async {
+    _exerciseSyncDebounce?.cancel();
+    final today = _formatDate(DateTime.now());
+    final exactSchedule = state.schedules
+        .where((item) => item.id == session.id)
+        .lastOrNull;
+    final schedule =
+        exactSchedule ??
+        state.schedules
+            .where(
+              (item) =>
+                  item.date == today && item.status == ScheduleStatus.planned,
+            )
+            .lastOrNull;
+    if (schedule == null || !schedule.id.startsWith('server_')) return;
+    final previews = session.exercises
+        .map(
+          (exercise) => PlannedExercisePreview(
+            name: exercise.name,
+            setsReps: '${exercise.targetSets}x${exercise.targetReps}',
+            primaryMuscle: exercise.primaryMuscle,
+          ),
+        )
+        .toList();
+    await _persistScheduleExercises(schedule.id, previews);
+  }
+
+  Future<String?> persistCompletedSession(
+    WorkoutSessionState session, {
+    required int durationSeconds,
+    String? workoutDate,
+  }) async {
+    lastFinishedWorkoutLogId = null;
+    if (!ref.read(authProvider).isAuthenticated) return null;
+    _exerciseSyncDebounce?.cancel();
+
+    final now = DateTime.now();
+    final targetDateText = workoutDate ?? _formatDate(now);
+    final targetDate = DateTime.tryParse(targetDateText) ?? now;
+    var schedule = state.schedules
+        .where(
+          (item) =>
+              item.id == session.id &&
+              item.id.startsWith('server_') &&
+              item.status == ScheduleStatus.planned,
+        )
+        .lastOrNull;
+    schedule ??= state.schedules
+        .where(
+          (item) =>
+              item.date == targetDateText &&
+              item.id.startsWith('server_') &&
+              item.status == ScheduleStatus.planned,
+        )
+        .lastOrNull;
+
+    final repository = ref.read(workoutSchedulePlanningRepositoryProvider);
+    if (schedule == null) {
+      final completedExercises = session.exercises.where((exercise) {
+        final sets = session.logs[exercise.exerciseId] ?? const <SetLog>[];
+        return sets.any((set) => set.completed);
+      }).toList();
+      final draftExercises = completedExercises.map((exercise) {
+        final persistedExerciseId = exercise.serverExerciseId;
+        final definition =
+            findExerciseByName(exercise.name) ??
+            (persistedExerciseId != null && persistedExerciseId > 0
+                ? ExerciseDefinition(
+                    id: 'ex_$persistedExerciseId',
+                    name: exercise.name,
+                    nameVi: exercise.name,
+                    primaryMuscle: exercise.primaryMuscle,
+                    primaryMuscleKey: 'other',
+                    secondaryMuscles: const [],
+                    equipment: exercise.equipment,
+                    description: '',
+                    instructions: const [],
+                  )
+                : null);
+        if (definition == null) {
+          throw WorkoutPlanningException(
+            'Không tìm thấy bài tập "${exercise.name}" trong thư viện.',
+          );
+        }
+        final completedSets =
+            session.logs[exercise.exerciseId]?.where((set) => set.completed) ??
+            const Iterable<SetLog>.empty();
+        final reps = completedSets.isEmpty
+            ? exercise.targetReps
+            : completedSets.first.reps;
+        return ScheduleDraftExercise(
+          exercise: definition,
+          targetSets: completedSets.length.clamp(1, 20),
+          targetRepsMin: reps.clamp(1, 1000),
+          targetRepsMax: reps.clamp(1, 1000),
+          restSeconds: 60,
+        );
+      }).toList();
+      if (draftExercises.isEmpty) return null;
+
+      final proposal = await repository.createDirectProposal(
+        sourceType: 'MANUAL',
+        days: [
+          ScheduleDraftDay(
+            date: targetDate,
+            time:
+                '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
+            title: session.title.isEmpty ? 'Buổi tập bổ sung' : session.title,
+            exercises: draftExercises,
+          ),
+        ],
+      );
+      final applied = await repository.applyProposal(proposal.id);
+      if (applied.isEmpty) return null;
+      mergeAppliedSchedules(
+        applied.map(_workoutScheduleFromApplied).toList(),
+        replaceMatchingDates: false,
+        loadTodaySession: false,
+      );
+      schedule = state.schedules
+          .where((item) => item.id == 'server_${applied.first.id}')
+          .lastOrNull;
+    }
+    if (schedule == null) return null;
+
+    final serverId = int.tryParse(schedule.id.replaceFirst('server_', ''));
+    if (serverId == null) return null;
+    await repository.finishWorkoutSession(
+      scheduleId: serverId,
+      session: session,
+      durationSeconds: durationSeconds,
+    );
+    lastFinishedWorkoutLogId = repository.takeLastFinishedWorkoutLogId();
+    final updatedSchedules = state.schedules.map((item) {
+      return item.id == schedule!.id
+          ? item.copyWith(status: ScheduleStatus.completed)
+          : item;
+    }).toList();
+    state = state.copyWith(schedules: updatedSchedules);
+    return schedule.id;
   }
 
   bool addExerciseToTodaySchedule(
@@ -497,8 +688,9 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
 
       final updatedSchedules = [...state.schedules];
       final updatedSchedule = current.copyWith(
-        targetMuscles:
-            mergedMuscles.isNotEmpty ? mergedMuscles : current.targetMuscles,
+        targetMuscles: mergedMuscles.isNotEmpty
+            ? mergedMuscles
+            : current.targetMuscles,
         durationMinutes: current.durationMinutes + 10,
         plannedExercises: [...current.plannedExercises, preview],
       );
@@ -528,17 +720,21 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
       );
 
       final remaining = state.schedules
-          .where((s) => !(s.date == todayStr && s.status == ScheduleStatus.rest))
+          .where(
+            (s) => !(s.date == todayStr && s.status == ScheduleStatus.rest),
+          )
           .toList();
       state = state.copyWith(schedules: [...remaining, newSchedule]);
     }
 
-    final startedAddOn = ref.read(workoutSessionProvider.notifier).addExercise(
-      exercise,
-      targetSets: targetSets,
-      targetReps: targetReps,
-      weightKg: weightKg,
-    );
+    final startedAddOn = ref
+        .read(workoutSessionProvider.notifier)
+        .addExercise(
+          exercise,
+          targetSets: targetSets,
+          targetReps: targetReps,
+          weightKg: weightKg,
+        );
 
     return startedAddOn;
   }
@@ -577,6 +773,7 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
   void mergeAppliedSchedules(
     List<WorkoutScheduleItem> applied, {
     bool replaceMatchingDates = true,
+    bool loadTodaySession = true,
   }) {
     final appliedIds = applied.map((item) => item.id).toSet();
     final appliedDates = applied.map((item) => item.date).toSet();
@@ -594,11 +791,58 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
     final todayApplied = applied
         .where((item) => item.date == todayStr)
         .firstOrNull;
-    if (todayApplied != null && todayApplied.plannedExercises.isNotEmpty) {
+    if (loadTodaySession &&
+        todayApplied != null &&
+        todayApplied.plannedExercises.isNotEmpty) {
       ref.read(workoutSessionProvider.notifier).loadFromSchedule(todayApplied);
     }
 
     state = state.copyWith(schedules: [...retained, ...applied]);
+  }
+
+  void replacePersonalizedSchedules(List<WorkoutScheduleItem> applied) {
+    if (applied.isEmpty) return;
+    final firstDate = applied
+        .map((item) => item.date)
+        .reduce((left, right) => left.compareTo(right) <= 0 ? left : right);
+    state = state.copyWith(
+      schedules: state.schedules.where((item) {
+        final isReplaceableAiSchedule =
+            item.sourceType == 'AI' &&
+            item.status == ScheduleStatus.planned &&
+            item.date.compareTo(firstDate) >= 0;
+        return !isReplaceableAiSchedule;
+      }).toList(),
+    );
+    mergeAppliedSchedules(applied, replaceMatchingDates: false);
+  }
+
+  WorkoutScheduleItem _workoutScheduleFromApplied(
+    AppliedWorkoutSchedule applied,
+  ) {
+    final muscles = applied.plannedExercises
+        .map((exercise) => exercise.primaryMuscle)
+        .whereType<String>()
+        .where((muscle) => muscle.isNotEmpty)
+        .toSet()
+        .join(' • ');
+    return WorkoutScheduleItem(
+      id: 'server_${applied.id}',
+      date: _formatDate(applied.date),
+      time: applied.time.length >= 5
+          ? applied.time.substring(0, 5)
+          : applied.time,
+      title: applied.title,
+      targetMuscles: muscles.isEmpty ? 'Theo lịch đã lưu' : muscles,
+      durationMinutes: 45,
+      status: applied.status == 'COMPLETED'
+          ? ScheduleStatus.completed
+          : ScheduleStatus.planned,
+      plannedExercises: applied.plannedExercises,
+      sourceType: applied.sourceType,
+      proposalId: applied.proposalId,
+      proposalScope: applied.proposalScope,
+    );
   }
 
   Future<void> syncFromServer({
@@ -636,19 +880,19 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
         final plannedList = item.plannedExercises.isNotEmpty
             ? item.plannedExercises
             : (date == today &&
-                    activeSession.exercises.isNotEmpty &&
-                    activeSession.id == id
-                ? activeSession.exercises
-                    .map(
-                      (exercise) => PlannedExercisePreview(
-                        name: exercise.name,
-                        setsReps:
-                            '${exercise.targetSets}x${exercise.targetReps}',
-                        primaryMuscle: exercise.primaryMuscle,
-                      ),
-                    )
-                    .toList()
-                : cached?.plannedExercises ?? const []);
+                      activeSession.exercises.isNotEmpty &&
+                      activeSession.id == id
+                  ? activeSession.exercises
+                        .map(
+                          (exercise) => PlannedExercisePreview(
+                            name: exercise.name,
+                            setsReps:
+                                '${exercise.targetSets}x${exercise.targetReps}',
+                            primaryMuscle: exercise.primaryMuscle,
+                          ),
+                        )
+                        .toList()
+                  : cached?.plannedExercises ?? const []);
 
         final serverMuscles = plannedList
             .map((exercise) => exercise.primaryMuscle)
@@ -670,6 +914,9 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
               ? ScheduleStatus.completed
               : ScheduleStatus.planned,
           plannedExercises: plannedList,
+          sourceType: item.sourceType,
+          proposalId: item.proposalId,
+          proposalScope: item.proposalScope,
         );
       }).toList();
 
@@ -685,7 +932,8 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
           if (item.id.startsWith('server_')) {
             return false;
           }
-          if (item.id.startsWith('sch_') || item.status == ScheduleStatus.planned) {
+          if (item.id.startsWith('sch_') ||
+              item.status == ScheduleStatus.planned) {
             return false;
           }
         }
@@ -696,12 +944,18 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
 
       final todayStr = _formatDate(DateTime.now());
       final todayServerItem = serverItems
-          .where((item) => item.date == todayStr && item.status != ScheduleStatus.rest)
+          .where(
+            (item) =>
+                item.date == todayStr && item.status != ScheduleStatus.rest,
+          )
           .firstOrNull;
 
-      if (todayServerItem != null && todayServerItem.plannedExercises.isNotEmpty) {
+      if (todayServerItem != null &&
+          todayServerItem.plannedExercises.isNotEmpty) {
         if (!activeSession.isFinalized) {
-          ref.read(workoutSessionProvider.notifier).loadFromSchedule(todayServerItem);
+          ref
+              .read(workoutSessionProvider.notifier)
+              .loadFromSchedule(todayServerItem);
         }
       } else if (todayServerItem == null) {
         if (!activeSession.isFinalized && activeSession.completedSets == 0) {
@@ -725,35 +979,57 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
       from: baseMonday.subtract(const Duration(days: 28)),
       to: baseMonday.add(const Duration(days: 62)),
     );
+    if (!ref.mounted) return;
     await syncWorkoutLogsFromServer();
   }
 
   Future<void> syncWorkoutLogsFromServer() async {
     if (!ref.read(authProvider).isAuthenticated) return;
     try {
-      final serverLogs =
-          await ref.read(weightLogRepositoryProvider).getWorkoutLogs();
+      final serverLogs = await ref
+          .read(weightLogRepositoryProvider)
+          .getWorkoutLogs();
+      if (!ref.mounted) return;
       final serverHistoryItems = serverLogs.map((log) {
-        final dateStr = _formatDate(log.completedAt);
+        final dateStr = _formatDate(log.workoutDate ?? log.completedAt);
+        final targetMuscles = log.exercises
+            .map((exercise) => exercise.primaryMuscle)
+            .where((muscle) => muscle != 'Không xác định')
+            .toSet()
+            .toList();
+        final completedSets = log.exercises.fold<int>(
+          0,
+          (total, exercise) => total + exercise.sets.length,
+        );
         return WorkoutHistoryItem(
           id: 'server_log_${log.id}',
           date: dateStr,
           workoutName: log.title,
           durationMinutes: log.durationMinutes,
           totalVolumeKg: log.totalVolumeKg,
-          completedSetsCount: log.totalExercises,
+          completedSetsCount: completedSets,
           prCount: log.prCount,
-          targetMuscles: const [],
-          exercises: const [],
+          targetMuscles: targetMuscles,
+          exercises: log.exercises,
         );
       }).toList();
 
       final localRealItems = state.history
-          .where((h) => (h.id.startsWith('local_') || h.id.startsWith('manual_')) && !h.id.startsWith('hist_'))
-          .where((h) => !serverHistoryItems.any((s) => s.date == h.date && s.workoutName == h.workoutName))
+          .where(
+            (h) =>
+                (h.id.startsWith('local_') || h.id.startsWith('manual_')) &&
+                !h.id.startsWith('hist_'),
+          )
+          .where(
+            (h) => !serverHistoryItems.any(
+              (s) => s.date == h.date && s.workoutName == h.workoutName,
+            ),
+          )
           .toList();
 
-      state = state.copyWith(history: [...localRealItems, ...serverHistoryItems]);
+      state = state.copyWith(
+        history: [...localRealItems, ...serverHistoryItems],
+      );
     } catch (_) {}
   }
 
@@ -868,7 +1144,9 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
   }
 
   void deleteSchedule(String scheduleId) {
-    final deleted = state.schedules.where((s) => s.id == scheduleId).firstOrNull;
+    final deleted = state.schedules
+        .where((s) => s.id == scheduleId)
+        .firstOrNull;
     state = state.copyWith(
       schedules: state.schedules.where((s) => s.id != scheduleId).toList(),
     );
@@ -888,16 +1166,21 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
     if (index == -1) return;
     final current = state.schedules[index];
 
-    final derivedTargetMuscles = (targetMuscles != null && targetMuscles.trim().isNotEmpty)
+    final derivedTargetMuscles =
+        (targetMuscles != null && targetMuscles.trim().isNotEmpty)
         ? targetMuscles
-        : (exercises.any((e) => e.primaryMuscle != null && e.primaryMuscle!.trim().isNotEmpty)
-            ? exercises
-                .map((e) => e.primaryMuscle)
-                .where((m) => m != null && m.trim().isNotEmpty)
-                .cast<String>()
-                .toSet()
-                .join(' • ')
-            : current.targetMuscles);
+        : (exercises.any(
+                (e) =>
+                    e.primaryMuscle != null &&
+                    e.primaryMuscle!.trim().isNotEmpty,
+              )
+              ? exercises
+                    .map((e) => e.primaryMuscle)
+                    .where((m) => m != null && m.trim().isNotEmpty)
+                    .cast<String>()
+                    .toSet()
+                    .join(' • ')
+              : current.targetMuscles);
 
     final updated = [...state.schedules];
     updated[index] = current.copyWith(
@@ -906,6 +1189,7 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
       targetMuscles: derivedTargetMuscles,
     );
     state = state.copyWith(schedules: updated);
+    _queuePersistScheduleExercises(scheduleId, exercises);
   }
 
   void restoreSchedule(WorkoutScheduleItem item, {int? atIndex}) {
@@ -951,6 +1235,7 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
     String? date,
     List<String> targetMuscles = const [],
     List<HistoryExerciseLog> exercises = const [],
+    String? scheduleId,
   }) {
     final targetDate = date ?? _formatDate(DateTime.now());
     final newHistoryItem = WorkoutHistoryItem(
@@ -965,12 +1250,14 @@ class WorkoutScheduleController extends Notifier<WorkoutScheduleState> {
       exercises: exercises,
     );
 
-    final activeSchedule = state.schedules
-        .where(
-          (item) =>
-              item.date == targetDate && item.status != ScheduleStatus.rest,
-        )
-        .lastOrNull ??
+    final activeSchedule =
+        state.schedules.where((item) => item.id == scheduleId).lastOrNull ??
+        state.schedules
+            .where(
+              (item) =>
+                  item.date == targetDate && item.status != ScheduleStatus.rest,
+            )
+            .lastOrNull ??
         state.schedules.where((item) => item.date == targetDate).lastOrNull;
 
     final plannedFromExercises = exercises.isNotEmpty

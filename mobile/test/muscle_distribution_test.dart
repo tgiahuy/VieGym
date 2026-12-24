@@ -4,7 +4,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:viegym/features/profile/application/muscle_distribution_controller.dart';
 import 'package:viegym/features/profile/domain/muscle_distribution_models.dart';
 import 'package:viegym/features/profile/presentation/profile_screen.dart';
+import 'package:viegym/features/workout/application/workout_schedule_controller.dart';
 import 'package:viegym/features/workout/domain/muscle_models.dart';
+import 'package:viegym/features/workout/domain/workout_models.dart';
 import 'package:viegym/features/workout/presentation/widgets/body_muscle_map.dart';
 
 void main() {
@@ -119,6 +121,42 @@ void main() {
         }
       },
     );
+
+    test('completed bodyweight workout contributes to muscle distribution', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final before = container
+          .read(muscleDistributionProvider)
+          .items[MuscleGroup.chest]!
+          .volumeKg;
+      container
+          .read(workoutScheduleProvider.notifier)
+          .recordWorkoutCompletion(
+            workoutName: 'Bodyweight chest',
+            durationMinutes: 20,
+            totalVolumeKg: 0,
+            completedSets: 2,
+            prCount: 0,
+            date: DateTime.now()
+                .subtract(const Duration(days: 1))
+                .toIso8601String()
+                .substring(0, 10),
+            exercises: const [
+              HistoryExerciseLog(
+                exerciseId: 'push-up',
+                exerciseName: 'Push-up',
+                primaryMuscle: 'Cơ ngực',
+                sets: [
+                  HistorySetLog(setNumber: 1, weightKg: 0, reps: 10),
+                  HistorySetLog(setNumber: 2, weightKg: 0, reps: 10),
+                ],
+              ),
+            ],
+          );
+
+      final state = container.read(muscleDistributionProvider);
+      expect(state.items[MuscleGroup.chest]?.volumeKg, before + 20);
+    });
   });
 
   group('Muscle Distribution UI Tests', () {

@@ -410,6 +410,7 @@ List<SessionExercise> buildSessionExercisesFromSchedule(
           targetSets: targetSets,
           targetReps: targetReps,
           weightKg: def.equipment == EquipmentType.bodyweight ? 0 : 20,
+          serverExerciseId: planned.serverExerciseId,
           thumbnailUrl: def.thumbnailUrl,
         );
       }
@@ -428,6 +429,7 @@ List<SessionExercise> buildSessionExercisesFromSchedule(
         targetSets: targetSets,
         targetReps: targetReps,
         weightKg: 20,
+        serverExerciseId: planned.serverExerciseId,
       );
     }).toList();
   }

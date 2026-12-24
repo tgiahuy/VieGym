@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from app.core.config import settings
 from app.models.schemas import (
     ChatOutput,
+    ChatOutputV2,
     DailyRecommendationOutput,
     GenerateRequest,
     GenerateResponse,
@@ -51,6 +52,18 @@ class AIProvider(Protocol):
 class MockAIProvider:
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         if request.requestType == RequestType.CHAT:
+            payload = None
+            if request.responseSchemaVersion == "chat-v2":
+                payload = {
+                    "schemaVersion": "chat-output-v2",
+                    "intent": "GENERAL",
+                    "safetyLevel": "NORMAL",
+                    "confidence": "MEDIUM",
+                    "assumptions": [],
+                    "evidenceIds": [],
+                    "followUpQuestions": [],
+                    "proposal": {"allowedAction": "NONE"},
+                }
             return GenerateResponse(
                 correlationId=request.correlationId,
                 content=(
@@ -58,6 +71,7 @@ class MockAIProvider:
                     "đau bất thường. Đây là hướng dẫn thể chất tổng quát, "
                     "không phải chẩn đoán y khoa."
                 ),
+                assistantPayload=payload,
                 providerMetadata={"provider": "mock", "model": "deterministic-m6", "latencyMs": 0},
             )
         if request.requestType in (RequestType.WORKOUT_PLAN, RequestType.MEAL_PLAN):
@@ -121,7 +135,12 @@ class GeminiProvider:
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         started = time.monotonic()
-        output_model = OUTPUT_MODELS[request.requestType]
+        output_model = (
+            ChatOutputV2
+            if request.requestType == RequestType.CHAT
+            and request.responseSchemaVersion == "chat-v2"
+            else OUTPUT_MODELS[request.requestType]
+        )
         response = await self._call_with_retry(request, output_model, started)
         text = response.text
         if not text:
@@ -138,6 +157,24 @@ class GeminiProvider:
                 correlationId=request.correlationId,
                 content=parsed.content,
                 safetyLevel=parsed.safetyLevel,
+                providerMetadata=metadata,
+            )
+        if isinstance(parsed, ChatOutputV2):
+            target_date = _target_date(request.renderedPrompt)
+            return GenerateResponse(
+                correlationId=request.correlationId,
+                content=parsed.answer,
+                safetyLevel=parsed.safetyLevel,
+                assistantPayload={
+                    "schemaVersion": "chat-output-v2",
+                    "intent": parsed.intent,
+                    "safetyLevel": parsed.safetyLevel.value,
+                    "confidence": parsed.confidence,
+                    "assumptions": parsed.assumptions,
+                    "evidenceIds": parsed.evidenceIds,
+                    "followUpQuestions": parsed.followUpQuestions,
+                    "proposal": _sanitize_proposal(parsed.proposal, request, target_date),
+                },
                 providerMetadata=metadata,
             )
         if isinstance(parsed, WorkoutPlanOutput):
@@ -257,14 +294,17 @@ def _system_instruction(request: GenerateRequest) -> str:
     if request.requestType == RequestType.WORKOUT_PLAN:
         sections.append(
             "Tạo MỘT buổi tập. Chỉ dùng exerciseId trong CANDIDATES.exercises. "
-            "Bài compound trước, isolation sau; không lặp bài. targetWeightKg chỉ đặt khi "
-            "candidate có lastWeightKg (không vượt quá lastWeightKg × 1.05), nếu không để null. "
+            "Bài compound trước, isolation sau; không lặp bài. Tuân thủ workoutConstraints nếu "
+            "được cung cấp. targetWeightKg chỉ đặt khi candidate có lastWeightKg và "
+            "capabilitySessionCount >= 3 (không vượt quá lastWeightKg × 1.05), nếu không để null. "
             "planTitle, rationale, coachingTip viết bằng tiếng Việt."
         )
     elif request.requestType == RequestType.MEAL_PLAN:
         sections.append(
             "Tạo thực đơn món Việt cho đúng các bữa được yêu cầu, mỗi bữa 1-4 món. Chỉ dùng "
             "foodId trong CANDIDATES.foods. servingMultiplier là số khẩu phần (0.5-2). "
+            "Tuân thủ nutritionConstraints nếu được cung cấp; LOG_PARTIAL có nghĩa là thiếu log, "
+            "không phải người dùng đã ăn 0 kcal. Không tự đề xuất thay đổi calorie target. "
             "Không tự tính calo: hệ thống sẽ tính lại từ cơ sở dữ liệu. "
             "dishName, coachingReason, rationale viết bằng tiếng Việt."
         )
@@ -278,7 +318,8 @@ def _system_instruction(request: GenerateRequest) -> str:
     else:
         sections.append(
             "Trả lời bằng tiếng Việt, ngắn gọn, cá nhân hoá theo CONTEXT khi có dữ liệu. "
-            "Đặt safetyLevel=CAUTION khi người dùng nhắc tới đau, chấn thương hoặc bệnh lý."
+            "Đặt safetyLevel=CAUTION khi người dùng nhắc tới đau, chấn thương hoặc bệnh lý. "
+            "Chỉ dùng evidenceIds đã được liệt kê trong hướng dẫn; không tự tạo evidence ID."
         )
     return "\n\n".join(sections)
 

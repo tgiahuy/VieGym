@@ -30,6 +30,10 @@ void main() {
         goal: FitnessGoal.gainMuscle,
         activityLevel: ActivityLevel.active,
         experience: TrainingExperience.intermediate,
+        targetWeightKg: 75,
+        workoutDaysPerWeek: 5,
+        sessionDurationMinutes: 75,
+        roadmapWeeks: 12,
       );
 
       final result = await repo.createProfile(inputProfile);
@@ -39,12 +43,21 @@ void main() {
       expect(adapter.lastPostData?['currentWeightKg'], 70.0);
       expect(adapter.lastPostData?['fitnessGoal'], 'GAIN_MUSCLE');
       expect(adapter.lastPostData?['activityLevel'], 'ACTIVE');
+      expect(adapter.lastPostData?['nickname'], 'Gia Huy');
+      expect(adapter.lastPostData?['targetWeightKg'], 75.0);
+      expect(adapter.lastPostData?['workoutDaysPerWeek'], 5);
+      expect(adapter.lastPostData?['sessionDurationMinutes'], 75);
+      expect(adapter.lastPostData?['roadmapWeeks'], 12);
 
       expect(result.nickname, 'Gia Huy');
       expect(result.bmi, 22.86);
       expect(result.bmr, 1674);
       expect(result.tdee, 2895);
       expect(result.targetCalories, 3195);
+      expect(result.targetWeightKg, 75);
+      expect(result.workoutDaysPerWeek, 5);
+      expect(result.sessionDurationMinutes, 75);
+      expect(result.roadmapWeeks, 12);
       expect(result.isCompleted, isTrue);
     });
 
@@ -70,6 +83,11 @@ void main() {
           goal: FitnessGoal.loseFat,
           activityLevel: ActivityLevel.veryActive,
           experience: TrainingExperience.advanced,
+          nickname: 'Huy mới',
+          targetWeightKg: 68,
+          workoutDaysPerWeek: 3,
+          sessionDurationMinutes: 45,
+          roadmapWeeks: 16,
         );
 
         final result = await repo.updateProfile(editProfile);
@@ -78,6 +96,11 @@ void main() {
         expect(adapter.lastPutData?.containsKey('currentWeightKg'), isFalse);
         expect(adapter.lastPutData?['fitnessGoal'], 'LOSE_WEIGHT');
         expect(adapter.lastPutData?['activityLevel'], 'VERY_ACTIVE');
+        expect(adapter.lastPutData?['nickname'], 'Huy mới');
+        expect(adapter.lastPutData?['targetWeightKg'], 68.0);
+        expect(adapter.lastPutData?['workoutDaysPerWeek'], 3);
+        expect(adapter.lastPutData?['sessionDurationMinutes'], 45);
+        expect(adapter.lastPutData?['roadmapWeeks'], 16);
         expect(result.isCompleted, isTrue);
       },
     );
@@ -124,7 +147,49 @@ void main() {
       expect(loadSuccess, isTrue);
       expect(container.read(healthProfileProvider).heightCm, 175);
     });
+
+    test(
+      'equipment onboarding is not completed when persistence fails',
+      () async {
+        final container = ProviderContainer(
+          overrides: [
+            healthProfileRepositoryProvider.overrideWithValue(
+              _FailingEquipmentRepository(),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(
+          equipmentOnboardingCompletedProvider.notifier,
+        );
+        await expectLater(
+          notifier.saveAndComplete({'db'}),
+          throwsA(isA<HealthProfileApiException>()),
+        );
+        expect(container.read(equipmentOnboardingCompletedProvider), isFalse);
+      },
+    );
   });
+}
+
+class _FailingEquipmentRepository implements HealthProfileRepository {
+  @override
+  Future<HealthProfile> createProfile(HealthProfile profile) async => profile;
+
+  @override
+  Future<HealthProfile?> getProfile() async => null;
+
+  @override
+  Future<void> saveEquipmentPreferences(Set<String> selectedLocalIds) async {
+    throw const HealthProfileApiException(
+      code: 'NETWORK_ERROR',
+      message: 'Không thể lưu thiết bị',
+    );
+  }
+
+  @override
+  Future<HealthProfile> updateProfile(HealthProfile profile) async => profile;
 }
 
 class _MockHealthApiAdapter implements HttpClientAdapter {
@@ -161,6 +226,12 @@ class _MockHealthApiAdapter implements HttpClientAdapter {
               'fitnessGoal': lastPostData?['fitnessGoal'] ?? 'GAIN_MUSCLE',
               'trainingExperience':
                   lastPostData?['trainingExperience'] ?? 'INTERMEDIATE',
+              'nickname': lastPostData?['nickname'] ?? '',
+              'targetWeightKg': lastPostData?['targetWeightKg'] ?? 70.0,
+              'workoutDaysPerWeek': lastPostData?['workoutDaysPerWeek'] ?? 4,
+              'sessionDurationMinutes':
+                  lastPostData?['sessionDurationMinutes'] ?? 60,
+              'roadmapWeeks': lastPostData?['roadmapWeeks'] ?? 8,
               'calculationVersion': 'viegym-health-v1',
               'calculatedAt': '2026-09-03T06:00:00Z',
             },
@@ -192,6 +263,12 @@ class _MockHealthApiAdapter implements HttpClientAdapter {
               'fitnessGoal': lastPutData?['fitnessGoal'] ?? 'LOSE_WEIGHT',
               'trainingExperience':
                   lastPutData?['trainingExperience'] ?? 'ADVANCED',
+              'nickname': lastPutData?['nickname'] ?? '',
+              'targetWeightKg': lastPutData?['targetWeightKg'] ?? 72.0,
+              'workoutDaysPerWeek': lastPutData?['workoutDaysPerWeek'] ?? 4,
+              'sessionDurationMinutes':
+                  lastPutData?['sessionDurationMinutes'] ?? 60,
+              'roadmapWeeks': lastPutData?['roadmapWeeks'] ?? 8,
               'calculationVersion': 'viegym-health-v1',
               'calculatedAt': '2026-09-03T06:00:00Z',
             },
@@ -220,6 +297,11 @@ class _MockHealthApiAdapter implements HttpClientAdapter {
             'activityLevel': 'ACTIVE',
             'fitnessGoal': 'GAIN_MUSCLE',
             'trainingExperience': 'INTERMEDIATE',
+            'nickname': 'Gia Huy',
+            'targetWeightKg': 75.0,
+            'workoutDaysPerWeek': 5,
+            'sessionDurationMinutes': 75,
+            'roadmapWeeks': 12,
             'calculationVersion': 'viegym-health-v1',
             'calculatedAt': '2026-09-03T06:00:00Z',
           },

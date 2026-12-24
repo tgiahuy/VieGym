@@ -136,9 +136,10 @@ class SettingsScreen extends ConsumerWidget {
                         borderRadius: BorderRadius.circular(14),
                       ),
                     ),
-                    onPressed: () {
+                    onPressed: () async {
                       Navigator.pop(dialogContext);
-                      ref.read(authProvider.notifier).logout();
+                      await ref.read(authProvider.notifier).logout();
+                      if (!context.mounted) return;
                       context.go('/welcome');
                     },
                     child: const Text(
@@ -319,19 +320,38 @@ class SettingsScreen extends ConsumerWidget {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(
+                    Icons.manage_search_rounded,
+                    color: AppColors.aiViolet,
+                  ),
+                  title: const Text(
+                    'Dữ liệu cá nhân hoá AI',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                  ),
+                  subtitle: const Text(
+                    'Xem độ đầy đủ, độ mới và sửa dữ liệu AI đang sử dụng.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () =>
+                      context.push('/profile/settings/ai-personalization'),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(
                     Icons.event_available_rounded,
                     color: AppColors.aiViolet,
                   ),
                   title: const Text(
-                    'Lịch trình luyện tập được cá nhân hoá',
+                    'Lịch trình đã được cá nhân hoá',
                     style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                   ),
                   subtitle: const Text(
-                    'AI lên lịch tập theo thời gian cụ thể để đạt mục tiêu của bạn.',
+                    'Xem lại các lịch trình AI đã tạo riêng cho bạn.',
                     style: TextStyle(fontSize: 12),
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () => context.push('/ai/personalized-schedule'),
+                  onTap: () =>
+                      context.push('/profile/settings/personalized-schedules'),
                 ),
                 const Divider(height: 1),
                 ListTile(

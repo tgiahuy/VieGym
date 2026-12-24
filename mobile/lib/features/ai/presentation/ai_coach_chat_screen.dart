@@ -173,6 +173,17 @@ class _AiCoachChatScreenState extends ConsumerState<AiCoachChatScreen> {
               ),
             ),
 
+          if (state.errorMessage != null && state.retryText == null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              color: colors.errorContainer.withValues(alpha: 0.45),
+              child: Text(
+                state.errorMessage!,
+                style: TextStyle(fontSize: 12, color: colors.onErrorContainer),
+              ),
+            ),
+
           // Horizontal Quick Suggestion Chips (Gợi ý bữa ăn & buổi tập)
           Container(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -275,6 +286,7 @@ class _MessageBubble extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isUser = message.sender == AiMessageSender.user;
+    final assistantPayload = message.assistantPayload;
     final colors = Theme.of(context).colorScheme;
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
@@ -315,9 +327,113 @@ class _MessageBubble extends ConsumerWidget {
               _MealProposalCard(proposal: proposal),
             if (message.proposal case final WorkoutProposal proposal)
               _WorkoutProposalCard(proposal: proposal),
+            if (!isUser && assistantPayload != null)
+              _AssistantContext(payload: assistantPayload),
             const SizedBox(height: 9),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _AssistantContext extends ConsumerWidget {
+  const _AssistantContext({required this.payload});
+
+  final AiAssistantPayload payload;
+
+  static const _evidenceLabels = <String, String>{
+    'WORKOUT_INTENT': 'mục tiêu buổi tập',
+    'NUTRITION_INTENT': 'mục tiêu dinh dưỡng',
+    'RECOVERY_INTENT': 'trạng thái phục hồi',
+    'PROGRESS_INTENT': 'tiến độ đã ghi nhận',
+    'READINESS_REQUIRED': 'check-in hôm nay',
+    'NUTRITION_TARGET_REQUIRED': 'mục tiêu dinh dưỡng',
+    'WEIGHT_HISTORY_REQUIRED': 'lịch sử cân nặng',
+  };
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final colors = Theme.of(context).colorScheme;
+    final evidence = payload.evidenceIds
+        .map(
+          (id) => _evidenceLabels[id] ?? id.toLowerCase().replaceAll('_', ' '),
+        )
+        .toSet()
+        .toList();
+    final showBadge =
+        payload.safetyLevel != 'NORMAL' || payload.confidence == 'LOW';
+    if (evidence.isEmpty && payload.followUpQuestions.isEmpty && !showBadge) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 7),
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (showBadge)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: payload.safetyLevel == 'CAUTION'
+                    ? AppColors.amberSoft
+                    : colors.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                payload.safetyLevel == 'CAUTION'
+                    ? 'Cần thận trọng'
+                    : 'Độ tin cậy thấp',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: payload.safetyLevel == 'CAUTION'
+                      ? AppColors.amber
+                      : colors.onSurfaceVariant,
+                ),
+              ),
+            ),
+          if (evidence.isNotEmpty) ...[
+            Text(
+              'Dựa trên',
+              style: TextStyle(
+                color: colors.onSurfaceVariant,
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              evidence.join(' • '),
+              style: TextStyle(color: colors.onSurfaceVariant, fontSize: 11.5),
+            ),
+          ],
+          if (payload.followUpQuestions.isNotEmpty) ...[
+            if (evidence.isNotEmpty) const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: payload.followUpQuestions
+                  .map(
+                    (question) => ActionChip(
+                      label: Text(question),
+                      onPressed: () =>
+                          ref.read(aiCoachProvider.notifier).send(question),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -528,6 +644,8 @@ class _MealProposalCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isApplying =
+        ref.watch(aiCoachProvider).applyingProposalId == proposal.id;
     return Card(
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
@@ -677,17 +795,43 @@ class _MealProposalCard extends ConsumerWidget {
             ),
             if (proposal.status == ProposalStatus.pending) ...[
               const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: isApplying
+                      ? null
+                      : () async {
+                          final multiplier = await _mealServingDialog(context);
+                          if (multiplier == null || !context.mounted) return;
+                          await ref
+                              .read(aiCoachProvider.notifier)
+                              .applyMealWithServingMultiplier(
+                                proposal.id,
+                                multiplier,
+                              );
+                        },
+                  icon: const Icon(Icons.tune_rounded, size: 17),
+                  label: const Text('Chỉnh khẩu phần rồi áp dụng'),
+                ),
+              ),
               Row(
                 children: [
                   Expanded(
                     child: FilledButton(
-                      onPressed: () => ref
-                          .read(aiCoachProvider.notifier)
-                          .applyMeal(proposal.id),
-                      child: const Text(
-                        'Thêm vào thực đơn',
-                        style: TextStyle(fontWeight: FontWeight.w800),
-                      ),
+                      onPressed: isApplying
+                          ? null
+                          : () => ref
+                                .read(aiCoachProvider.notifier)
+                                .applyMeal(proposal.id),
+                      child: isApplying
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text(
+                              'Áp dụng vào thực đơn',
+                              style: TextStyle(fontWeight: FontWeight.w800),
+                            ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -715,6 +859,8 @@ class _WorkoutProposalCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = Theme.of(context).colorScheme;
+    final isApplying =
+        ref.watch(aiCoachProvider).applyingProposalId == proposal.id;
 
     return Card(
       margin: EdgeInsets.zero,
@@ -834,20 +980,42 @@ class _WorkoutProposalCard extends ConsumerWidget {
             ),
             if (proposal.status == ProposalStatus.pending) ...[
               const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: isApplying
+                      ? null
+                      : () async {
+                          final sets = await _workoutSetsDialog(context);
+                          if (sets == null || !context.mounted) return;
+                          await ref
+                              .read(aiCoachProvider.notifier)
+                              .applyWorkoutWithSets(proposal.id, sets);
+                        },
+                  icon: const Icon(Icons.tune_rounded, size: 17),
+                  label: const Text('Chỉnh số hiệp rồi áp dụng'),
+                ),
+              ),
               Row(
                 children: [
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () {
-                        ref
-                            .read(aiCoachProvider.notifier)
-                            .applyWorkout(proposal.id);
-                        context.push('/workout/session');
-                      },
-                      icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                      label: const Text(
-                        'Bắt đầu tập ngay',
-                        style: TextStyle(fontWeight: FontWeight.w800),
+                      onPressed: isApplying
+                          ? null
+                          : () async {
+                              await ref
+                                  .read(aiCoachProvider.notifier)
+                                  .applyWorkout(proposal.id);
+                            },
+                      icon: isApplying
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.play_arrow_rounded, size: 18),
+                      label: Text(
+                        isApplying ? 'Đang áp dụng...' : 'Áp dụng vào lịch tập',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
                     ),
                   ),
@@ -866,6 +1034,40 @@ class _WorkoutProposalCard extends ConsumerWidget {
       ),
     );
   }
+}
+
+Future<double?> _mealServingDialog(BuildContext context) {
+  return showDialog<double>(
+    context: context,
+    builder: (context) => SimpleDialog(
+      title: const Text('Chọn khẩu phần'),
+      children: [0.5, 1.0, 1.5, 2.0]
+          .map(
+            (value) => SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, value),
+              child: Text('${value.toStringAsFixed(1)} khẩu phần'),
+            ),
+          )
+          .toList(),
+    ),
+  );
+}
+
+Future<int?> _workoutSetsDialog(BuildContext context) {
+  return showDialog<int>(
+    context: context,
+    builder: (context) => SimpleDialog(
+      title: const Text('Số hiệp cho mỗi bài'),
+      children: [2, 3, 4, 5]
+          .map(
+            (value) => SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, value),
+              child: Text('$value hiệp'),
+            ),
+          )
+          .toList(),
+    ),
+  );
 }
 
 class _StatusChip extends StatelessWidget {

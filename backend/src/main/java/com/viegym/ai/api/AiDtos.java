@@ -21,10 +21,23 @@ public final class AiDtos {
     public record UpdateConsent(
             @NotBlank String mode, @NotBlank String consentVersion, @NotBlank String source) {}
 
+    public record PersonalizationStatus(
+            Consent consent,
+            Map<String, Map<String, Object>> completenessByPurpose,
+            OffsetDateTime refreshedAt) {}
+
+    public record PersonalizationDataSummary(
+            boolean personalizationEnabled,
+            Map<String, Map<String, Object>> features,
+            Map<String, String> deepLinks,
+            OffsetDateTime generatedAt) {}
+
     public record CreateConversation(
             @NotBlank @Size(max = 160) String title, @NotBlank String requestedMode) {}
 
     public record SendMessage(@NotBlank @Size(max = 4000) String content) {}
+
+    public record LinkMessageRecommendation(@NotNull Long recommendationId) {}
 
     public record Message(
             Long id,
@@ -33,7 +46,19 @@ public final class AiDtos {
             String mode,
             String safetyLevel,
             String disclaimer,
-            OffsetDateTime createdAt) {}
+            OffsetDateTime createdAt,
+            Map<String, Object> assistantPayload) {
+        public Message(
+                Long id,
+                String role,
+                String content,
+                String mode,
+                String safetyLevel,
+                String disclaimer,
+                OffsetDateTime createdAt) {
+            this(id, role, content, mode, safetyLevel, disclaimer, createdAt, null);
+        }
+    }
 
     public record Conversation(
             Long id,
@@ -45,7 +70,16 @@ public final class AiDtos {
             List<Message> messages) {}
 
     public record MessageExchange(
-            Message userMessage, Message assistantMessage, String mode, String correlationId) {}
+            Message userMessage,
+            Message assistantMessage,
+            String mode,
+            String correlationId,
+            Map<String, Object> assistantPayload) {
+        public MessageExchange(
+                Message userMessage, Message assistantMessage, String mode, String correlationId) {
+            this(userMessage, assistantMessage, mode, correlationId, null);
+        }
+    }
 
     public record Recommendation(
             Long id,
@@ -70,10 +104,34 @@ public final class AiDtos {
 
     public record GenerateDaily(LocalDate targetDate) {}
 
-    public record ApplyRecommendation(@NotNull Integer expectedVersion) {}
+    public record ApplyRecommendation(
+            @NotNull Integer expectedVersion,
+            @Size(max = 20, message = "editSummary supports at most 20 changed fields")
+                    Map<String, Object> editSummary) {
+        public ApplyRecommendation(Integer expectedVersion) {
+            this(expectedVersion, Map.of());
+        }
+    }
+
+    public enum DismissReason {
+        NOT_RELEVANT,
+        TOO_HARD,
+        TOO_EASY,
+        NO_EQUIPMENT,
+        PAIN,
+        DISLIKE,
+        ALREADY_DONE,
+        OTHER
+    }
 
     public record DismissRecommendation(
-            @NotNull Integer expectedVersion, @Size(max = 500) String feedback) {}
+            @NotNull Integer expectedVersion,
+            DismissReason reason,
+            @Size(max = 500) String feedback) {
+        public DismissRecommendation(Integer expectedVersion, String feedback) {
+            this(expectedVersion, null, feedback);
+        }
+    }
 
     public record RecommendationAction(
             Long recommendationId,

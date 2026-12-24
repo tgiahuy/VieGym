@@ -9,6 +9,7 @@ import com.viegym.ai.infrastructure.AiProviderClient.ProviderRequest;
 import com.viegym.ai.infrastructure.AiProviderClient.ProviderResponse;
 import com.viegym.common.error.ApiErrorCode;
 import com.viegym.common.error.ApiException;
+import com.viegym.observability.CorrelationId;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -30,8 +31,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.stream.Collectors;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -52,7 +53,6 @@ public class AiPlanService {
     static final String MEAL_PURPOSE = "MEAL_PLAN";
     static final String WORKOUT_ACTION = "CREATE_WORKOUT_SCHEDULE_PROPOSAL";
     static final String HEURISTIC = "heuristic";
-    private static final int PLAN_GENERATIONS_PER_DAY = 10;
     private static final int MAX_DAYS_AHEAD = 14;
 
     private static final List<String> MEAL_ORDER = List.of("BREAKFAST", "LUNCH", "DINNER", "SNACK");
@@ -108,6 +108,9 @@ public class AiPlanService {
     private final AiProviderClient provider;
     private final AiPromptConfigurationService promptConfiguration;
     private final TransactionTemplate transactions;
+    private final AiTelemetry telemetry;
+    private final AiFeatureFlags featureFlags;
+    private final int planGenerationsPerDay;
 
     public AiPlanService(
             JdbcTemplate jdbc,
@@ -116,7 +119,10 @@ public class AiPlanService {
             AiContextBuilder contextBuilder,
             AiProviderClient provider,
             AiPromptConfigurationService promptConfiguration,
-            PlatformTransactionManager transactionManager) {
+            PlatformTransactionManager transactionManager,
+            AiTelemetry telemetry,
+            AiFeatureFlags featureFlags,
+            @Value("${ai.generation.plans-per-day:10}") int planGenerationsPerDay) {
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.clock = clock;
@@ -124,6 +130,9 @@ public class AiPlanService {
         this.provider = provider;
         this.promptConfiguration = promptConfiguration;
         this.transactions = new TransactionTemplate(transactionManager);
+        this.telemetry = telemetry;
+        this.featureFlags = featureFlags;
+        this.planGenerationsPerDay = Math.max(1, planGenerationsPerDay);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -134,6 +143,11 @@ public class AiPlanService {
             Long userId, AiDtos.GenerateWorkout request, String idempotencyKey) {
         validateIdempotencyKey(idempotencyKey);
         requireUser(userId);
+        if (recentMedicalRiskInChat(userId)) {
+            throw new ApiException(
+                    ApiErrorCode.VALIDATION_ERROR,
+                    "Không thể tạo lịch tập sau khi bạn báo đau ngực hoặc triệu chứng nguy hiểm. Hãy được nhân viên y tế đánh giá trước khi tập.");
+        }
         AiDtos.GenerateWorkout input =
                 request == null
                         ? new AiDtos.GenerateWorkout(null, null, null, null, null, null, null)
@@ -167,6 +181,17 @@ public class AiPlanService {
 
         try {
             boolean personalized = consentEnabled(userId);
+            boolean adaptiveWorkout =
+                    personalized && featureFlags.isAdaptiveWorkoutPlanV2EnabledFor(userId);
+            telemetry.recordRolloutDecision(
+                    "ADAPTIVE_WORKOUT_PLAN_V2",
+                    adaptiveWorkout,
+                    featureFlags.getRolloutPercentage());
+            WorkoutPolicy policy =
+                    adaptiveWorkout
+                            ? workoutPolicy(userId, date, duration, intensity)
+                            : WorkoutPolicy.legacy(duration, intensity);
+            telemetry.recordPersonalization(WORKOUT_PURPOSE, personalized);
             AiContextBuilder.ContextBundle bundle =
                     contextBuilder.build(
                             userId,
@@ -188,8 +213,11 @@ public class AiPlanService {
                         "Không có bài tập phù hợp với thiết bị và nhóm cơ đã chọn");
             }
             if (personalized) persistSnapshot(userId, WORKOUT_PURPOSE, bundle);
-            int minExercises = clamp(duration / 10, 3, 8);
-            int maxExercises = clamp(duration / 8, 3, 10);
+            int minExercises = clamp(policy.durationMinutes() / 10, 2, 8);
+            int maxExercises =
+                    Math.min(
+                            clamp(policy.durationMinutes() / 8, 2, 10),
+                            Math.max(2, policy.totalSetLimit() / 2));
 
             AiPromptConfigurationService.ResolvedPrompt prompt =
                     promptConfiguration.resolve(
@@ -201,9 +229,9 @@ public class AiPlanService {
                             + "\n\nNHIỆM VỤ: Thiết kế một buổi tập cho ngày "
                             + date
                             + ". Thời lượng: "
-                            + duration
+                            + policy.durationMinutes()
                             + " phút. Cường độ: "
-                            + intensity
+                            + policy.intensity()
                             + ". Nhóm cơ mục tiêu: "
                             + (muscles.isEmpty()
                                     ? "toàn thân/tuỳ chọn"
@@ -212,13 +240,45 @@ public class AiPlanService {
                             + minExercises
                             + "-"
                             + maxExercises
-                            + ". Tránh ưu tiên nhóm cơ có status RECOVERING trong CONTEXT.recovery.";
+                            + ". Mỗi bài tối đa "
+                            + policy.maxSetsPerExercise()
+                            + " hiệp; tổng tối đa "
+                            + policy.totalSetLimit()
+                            + " hiệp; số lần lặp mỗi hiệp trong khoảng "
+                            + policy.repsMin()
+                            + "-"
+                            + policy.repsMax()
+                            + " lần. Chỉ đặt mức tạ khi candidate có lastWeightKg và "
+                            + "capabilitySessionCount >= 3. "
+                            + "Tránh nhóm cơ RECOVERING và không chọn nhóm cơ AVOID.";
             startRequest(userId, WORKOUT_PURPOSE, batch.correlationId(), prompt.version());
+            Map<String, Object> providerContext =
+                    adaptiveWorkout && bundle.shadowContext() != null
+                            ? bundle.shadowContext()
+                            : bundle.context();
+            Map<String, Object> providerCandidates = new LinkedHashMap<>(bundle.candidates());
+            if (adaptiveWorkout) {
+                providerCandidates.put(
+                        "workoutConstraints",
+                        Map.of(
+                                "maxSetsPerExercise",
+                                policy.maxSetsPerExercise(),
+                                "maxTotalSets",
+                                policy.totalSetLimit(),
+                                "repsMin",
+                                policy.repsMin(),
+                                "repsMax",
+                                policy.repsMax(),
+                                "durationMinutes",
+                                policy.durationMinutes(),
+                                "allowWeightSuggestion",
+                                "capabilitySessionCount >= 3"));
+            }
 
             WorkoutDraft draft = null;
             String failure = null;
             String generatedBy = HEURISTIC;
-            String safety = "NORMAL";
+            String safety = personalized ? "NORMAL" : "CAUTION";
             try {
                 ProviderResponse response =
                         provider.generate(
@@ -227,31 +287,61 @@ public class AiPlanService {
                                         WORKOUT_PURPOSE,
                                         prompt.version(),
                                         rendered,
-                                        bundle.context(),
-                                        bundle.candidates(),
+                                        providerContext,
+                                        providerCandidates,
                                         List.of(),
                                         List.of()));
                 if ("BLOCKED".equalsIgnoreCase(response.safetyLevel())) {
                     failure = "AI_OUTPUT_BLOCKED";
                 } else {
-                    draft = validateWorkout(response.plan(), candidates, maxExercises);
+                    draft =
+                            validateWorkout(
+                                    response.plan(),
+                                    candidates,
+                                    maxExercises,
+                                    policy.maxSetsPerExercise(),
+                                    policy.repsMin(),
+                                    policy.repsMax(),
+                                    adaptiveWorkout);
                     if (draft == null) {
                         failure = "AI_OUTPUT_INVALID";
                     } else {
                         generatedBy = providerName(response);
-                        safety =
-                                "CAUTION".equalsIgnoreCase(response.safetyLevel())
-                                        ? "CAUTION"
-                                        : "NORMAL";
+                        if ("CAUTION".equalsIgnoreCase(response.safetyLevel())) {
+                            safety = "CAUTION";
+                        }
                     }
                 }
             } catch (ApiException exception) {
                 failure = exception.code().name();
             }
             if (draft == null) {
-                draft = heuristicWorkout(candidates, muscles, duration, intensity, minExercises);
+                telemetry.recordFallback(WORKOUT_PURPOSE);
+                draft =
+                        heuristicWorkout(
+                                candidates,
+                                muscles,
+                                policy.durationMinutes(),
+                                policy.intensity(),
+                                minExercises,
+                                policy.maxSetsPerExercise(),
+                                policy.repsMin(),
+                                policy.repsMax(),
+                                adaptiveWorkout);
             } else if (draft.exercises().size() < minExercises) {
-                draft = padWorkout(draft, candidates, intensity, minExercises);
+                draft =
+                        padWorkout(
+                                draft,
+                                candidates,
+                                policy.intensity(),
+                                minExercises,
+                                policy.maxSetsPerExercise(),
+                                policy.repsMin(),
+                                policy.repsMax(),
+                                adaptiveWorkout);
+            }
+            if (adaptiveWorkout) {
+                draft = constrainWorkout(draft, policy);
             }
             WorkoutDraft finalDraft = draft;
             String finalGeneratedBy = generatedBy;
@@ -266,8 +356,7 @@ public class AiPlanService {
                                 finalGeneratedBy,
                                 finalSafety,
                                 personalized,
-                                intensity,
-                                duration);
+                                policy);
                         completeBatch(batch.id(), "SUCCEEDED");
                     });
             finishRequest(batch.correlationId(), failure == null ? "SUCCEEDED" : "FAILED", failure);
@@ -279,8 +368,27 @@ public class AiPlanService {
         }
     }
 
+    private boolean recentMedicalRiskInChat(Long userId) {
+        Boolean found =
+                jdbc.queryForObject(
+                        "select exists(select 1 from ai_requests r "
+                                + "join ai_messages m on m.correlation_id = r.correlation_id "
+                                + "where r.user_id = ? and r.request_type = 'CHAT' "
+                                + "and r.failure_code = 'MEDICAL_RISK' and m.role = 'USER' "
+                                + "and r.completed_at >= current_timestamp - interval '24 hours')",
+                        Boolean.class,
+                        userId);
+        return Boolean.TRUE.equals(found);
+    }
+
     private WorkoutDraft validateWorkout(
-            Map<String, Object> plan, List<Map<String, Object>> candidates, int maxExercises) {
+            Map<String, Object> plan,
+            List<Map<String, Object>> candidates,
+            int maxExercises,
+            int maxSetsPerExercise,
+            int policyRepsMin,
+            int policyRepsMax,
+            boolean adaptive) {
         if (plan == null) return null;
         Map<Long, Map<String, Object>> byId = byId(candidates);
         List<Map<String, Object>> exercises = new ArrayList<>();
@@ -289,9 +397,14 @@ public class AiPlanService {
             Long id = longValue(raw.get("exerciseId"));
             if (id == null || !byId.containsKey(id) || !seen.add(id)) continue;
             Map<String, Object> candidate = byId.get(id);
-            int sets = clamp(intValue(raw.get("targetSets"), 3), 1, 6);
-            int repsMin = clamp(intValue(raw.get("targetRepsMin"), 8), 1, 30);
-            int repsMax = clamp(intValue(raw.get("targetRepsMax"), repsMin), repsMin, 30);
+            int sets = clamp(intValue(raw.get("targetSets"), 3), 1, maxSetsPerExercise);
+            int repsMin =
+                    clamp(intValue(raw.get("targetRepsMin"), 8), policyRepsMin, policyRepsMax);
+            int repsMax =
+                    clamp(
+                            intValue(raw.get("targetRepsMax"), repsMin),
+                            repsMin,
+                            policyRepsMax);
             int rest = clamp(intValue(raw.get("restSeconds"), 90), 30, 300);
             exercises.add(
                     exercise(
@@ -300,7 +413,7 @@ public class AiPlanService {
                             repsMin,
                             repsMax,
                             rest,
-                            safeWeight(raw.get("targetWeightKg"), candidate.get("lastWeightKg")),
+                            safeWeight(raw.get("targetWeightKg"), candidate, adaptive),
                             optionalText(raw.get("coachingTip"), 300)));
             if (exercises.size() == maxExercises) break;
         }
@@ -319,25 +432,30 @@ public class AiPlanService {
             WorkoutDraft draft,
             List<Map<String, Object>> candidates,
             String intensity,
-            int minExercises) {
+            int minExercises,
+            int maxSetsPerExercise,
+            int policyRepsMin,
+            int policyRepsMax,
+            boolean adaptive) {
         Set<Long> used =
                 draft.exercises().stream()
                         .map(ex -> longValue(ex.get("exerciseId")))
                         .collect(Collectors.toSet());
         int[] scheme = scheme(intensity);
+        int repsMin = clamp(scheme[1], policyRepsMin, policyRepsMax);
+        int repsMax = clamp(scheme[2], repsMin, policyRepsMax);
         List<Map<String, Object>> exercises = new ArrayList<>(draft.exercises());
         for (Map<String, Object> candidate : candidates) {
             if (exercises.size() >= minExercises) break;
             if (used.contains(longValue(candidate.get("id")))) continue;
-            Object last = candidate.get("lastWeightKg");
             exercises.add(
                     exercise(
                             candidate,
-                            scheme[0],
-                            scheme[1],
-                            scheme[2],
+                            Math.min(scheme[0], maxSetsPerExercise),
+                            repsMin,
+                            repsMax,
                             scheme[3],
-                            last == null ? null : decimal(last),
+                            candidateWeight(candidate, adaptive),
                             null));
         }
         return new WorkoutDraft(draft.title(), draft.rationale(), exercises);
@@ -357,17 +475,20 @@ public class AiPlanService {
             Set<String> muscles,
             int duration,
             String intensity,
-            int minExercises) {
+            int minExercises,
+            int maxSetsPerExercise,
+            int policyRepsMin,
+            int policyRepsMax,
+            boolean adaptive) {
         int[] scheme = scheme(intensity);
-        int sets = scheme[0];
-        int repsMin = scheme[1];
-        int repsMax = scheme[2];
+        int sets = Math.min(scheme[0], maxSetsPerExercise);
+        int repsMin = clamp(scheme[1], policyRepsMin, policyRepsMax);
+        int repsMax = clamp(scheme[2], repsMin, policyRepsMax);
         int rest = scheme[3];
         int count = Math.min(candidates.size(), Math.max(minExercises, clamp(duration / 10, 3, 8)));
         // Candidates are already ordered round-robin across muscles, recovered muscles first.
         List<Map<String, Object>> exercises = new ArrayList<>();
         for (Map<String, Object> candidate : candidates.subList(0, count)) {
-            Object last = candidate.get("lastWeightKg");
             exercises.add(
                     exercise(
                             candidate,
@@ -375,7 +496,7 @@ public class AiPlanService {
                             repsMin,
                             repsMax,
                             rest,
-                            last == null ? null : decimal(last),
+                            candidateWeight(candidate, adaptive),
                             null));
         }
         String focus = muscles.isEmpty() ? "toàn thân" : muscleNames(muscles);
@@ -412,14 +533,194 @@ public class AiPlanService {
      * A target weight is only kept when the user has logged this exercise; it may progress at most
      * 5% above the heaviest recent set.
      */
-    private static BigDecimal safeWeight(Object proposed, Object lastWeight) {
+    private static BigDecimal safeWeight(
+            Object proposed, Map<String, Object> candidate, boolean adaptive) {
+        Object lastWeight = candidate.get("lastWeightKg");
         if (lastWeight == null) return null;
+        if (adaptive && intValue(candidate.get("capabilitySessionCount"), 0) < 3) return null;
         BigDecimal last = decimal(lastWeight);
-        BigDecimal cap = roundToHalf(last.multiply(new BigDecimal("1.05")));
+        boolean holdWeight =
+                "DECLINING".equals(candidate.get("performanceTrend"))
+                        || (candidate.get("recentRpe") != null
+                                && decimal(candidate.get("recentRpe"))
+                                                .compareTo(new BigDecimal("9.0"))
+                                        >= 0);
+        BigDecimal cap =
+                holdWeight ? last : roundToHalf(last.multiply(new BigDecimal("1.05")));
         if (proposed == null) return last;
         BigDecimal value = decimal(proposed);
         if (value.signum() <= 0) return last;
         return roundToHalf(value.min(cap));
+    }
+
+    private static BigDecimal candidateWeight(
+            Map<String, Object> candidate, boolean adaptive) {
+        return safeWeight(null, candidate, adaptive);
+    }
+
+    private WorkoutPolicy workoutPolicy(
+            Long userId, LocalDate date, int requestedDuration, String requestedIntensity) {
+        List<Map<String, Object>> profiles =
+                jdbc.queryForList(
+                        "select training_experience, fitness_goal from health_profiles where user_id = ?",
+                        userId);
+        String experience =
+                profiles.isEmpty()
+                        ? "BEGINNER"
+                        : String.valueOf(profiles.getFirst().get("training_experience"));
+        String goal =
+                profiles.isEmpty()
+                        ? "MAINTAIN_WEIGHT"
+                        : String.valueOf(profiles.getFirst().get("fitness_goal"));
+        int maxSets =
+                switch (experience) {
+                    case "ADVANCED" -> 5;
+                    case "INTERMEDIATE" -> 4;
+                    default -> 3;
+                };
+        int totalSets =
+                switch (experience) {
+                    case "ADVANCED" -> 24;
+                    case "INTERMEDIATE" -> 18;
+                    default -> 12;
+                };
+        int maximumDuration =
+                switch (experience) {
+                    case "ADVANCED" -> 120;
+                    case "INTERMEDIATE" -> 90;
+                    default -> 60;
+                };
+        int duration = Math.min(requestedDuration, maximumDuration);
+        String intensity = requestedIntensity;
+        boolean deload = false;
+        List<String> reasons = new ArrayList<>();
+        if (duration < requestedDuration) reasons.add("EXPERIENCE_DURATION_CLAMPED");
+        int repsMin =
+                switch (goal) {
+                    case "GAIN_MUSCLE" -> 6;
+                    case "LOSE_WEIGHT" -> 10;
+                    default -> 8;
+                };
+        int repsMax =
+                switch (goal) {
+                    case "GAIN_MUSCLE", "GAIN_WEIGHT" -> 15;
+                    case "LOSE_WEIGHT" -> 20;
+                    default -> 15;
+                };
+        List<Map<String, Object>> readiness =
+                jdbc.queryForList(
+                        "select sleep_hours, energy_level, overall_soreness, available_minutes from user_readiness_checkins where user_id = ? and checkin_date = ?",
+                        userId,
+                        Date.valueOf(date));
+        if (!readiness.isEmpty()) {
+            Map<String, Object> row = readiness.getFirst();
+            Object available = row.get("available_minutes");
+            if (available instanceof Number number && number.intValue() < duration) {
+                duration = Math.max(15, number.intValue());
+                reasons.add("READINESS_DURATION_CLAMPED");
+            }
+            int energy = intValue(row.get("energy_level"), 3);
+            int soreness = intValue(row.get("overall_soreness"), 0);
+            BigDecimal sleep =
+                    row.get("sleep_hours") == null ? null : decimal(row.get("sleep_hours"));
+            if (energy <= 2
+                    || soreness >= 7
+                    || (sleep != null && sleep.compareTo(new BigDecimal("5.0")) < 0)) {
+                deload = true;
+                reasons.add("LOW_READINESS_DELOAD");
+            }
+        } else {
+            reasons.add("READINESS_UNKNOWN");
+        }
+        Map<String, Object> load =
+                jdbc.queryForMap(
+                        "select count(f.id) samples, avg(f.session_rpe) average_rpe from workout_session_feedback f join workout_logs wl on wl.id = f.workout_log_id where wl.user_id = ? and wl.completed_at >= current_timestamp - interval '7 days'",
+                        userId);
+        int samples = intValue(load.get("samples"), 0);
+        BigDecimal averageRpe =
+                load.get("average_rpe") == null ? null : decimal(load.get("average_rpe"));
+        if (samples >= 2
+                && averageRpe != null
+                && averageRpe.compareTo(new BigDecimal("8.5")) >= 0) {
+            deload = true;
+            reasons.add("HIGH_RECENT_RPE_DELOAD");
+        }
+        if (deload) {
+            intensity = "LIGHT";
+            maxSets = Math.min(maxSets, 3);
+            totalSets = Math.min(totalSets, experience.equals("BEGINNER") ? 8 : 12);
+        }
+        return new WorkoutPolicy(
+                duration,
+                intensity,
+                maxSets,
+                totalSets,
+                experience,
+                goal,
+                repsMin,
+                repsMax,
+                deload,
+                List.copyOf(reasons),
+                "adaptive-workout-v2");
+    }
+
+    private static WorkoutDraft constrainWorkout(WorkoutDraft draft, WorkoutPolicy policy) {
+        List<Map<String, Object>> exercises = new ArrayList<>();
+        int usedSets = 0;
+        for (Map<String, Object> original : draft.exercises()) {
+            if (usedSets >= policy.totalSetLimit()) break;
+            Map<String, Object> exercise = new LinkedHashMap<>(original);
+            int sets =
+                    Math.min(
+                            intValue(exercise.get("targetSets"), 3),
+                            Math.min(
+                                    policy.maxSetsPerExercise(),
+                                    policy.totalSetLimit() - usedSets));
+            if (sets <= 0) continue;
+            exercise.put("targetSets", sets);
+            if (exercise.get("targetWeightKg") == null
+                    && optionalText(exercise.get("coachingTip"), 300) == null) {
+                exercise.put(
+                        "coachingTip",
+                        "Chọn mức tạ giúp bạn còn khoảng 3 reps dự trữ (RPE 7); không cần tăng tạ nếu kỹ thuật chưa ổn định.");
+            }
+            exercises.add(exercise);
+            usedSets += sets;
+        }
+        int upper = Math.round(policy.durationMinutes() * 1.15f);
+        int lower = Math.round(policy.durationMinutes() * 0.85f);
+        while (estimatedMinutes(exercises) > upper && !exercises.isEmpty()) {
+            Map<String, Object> last = exercises.getLast();
+            int sets = intValue(last.get("targetSets"), 1);
+            if (sets > 1) {
+                last.put("targetSets", sets - 1);
+                usedSets--;
+            } else if (exercises.size() > 2) {
+                exercises.removeLast();
+                usedSets--;
+            } else {
+                break;
+            }
+        }
+        int cursor = 0;
+        while (estimatedMinutes(exercises) < lower
+                && usedSets < policy.totalSetLimit()
+                && !exercises.isEmpty()) {
+            Map<String, Object> exercise = exercises.get(cursor % exercises.size());
+            int sets = intValue(exercise.get("targetSets"), 1);
+            if (sets < policy.maxSetsPerExercise()) {
+                exercise.put("targetSets", sets + 1);
+                usedSets++;
+            }
+            cursor++;
+            if (cursor > exercises.size() * policy.maxSetsPerExercise()) break;
+        }
+        String rationale = draft.rationale();
+        if (policy.deload()) {
+            rationale +=
+                    " Hệ thống đã giảm cường độ và khối lượng dựa trên readiness hoặc tải gần đây.";
+        }
+        return new WorkoutDraft(draft.title(), rationale, exercises);
     }
 
     private void insertWorkoutRecommendation(
@@ -430,8 +731,7 @@ public class AiPlanService {
             String generatedBy,
             String safety,
             boolean personalized,
-            String intensity,
-            int duration) {
+            WorkoutPolicy policy) {
         int estimated = estimatedMinutes(draft.exercises());
         Map<String, Object> preview = new LinkedHashMap<>();
         preview.put("allowedAction", WORKOUT_ACTION);
@@ -440,11 +740,30 @@ public class AiPlanService {
         preview.put("rationale", draft.rationale());
         preview.put("estimatedDurationMinutes", estimated);
         preview.put("exercises", draft.exercises());
+        preview.put(
+                "adaptivePolicy",
+                Map.of(
+                        "ruleVersion",
+                        policy.ruleVersion(),
+                        "experience",
+                        policy.experience(),
+                        "goal",
+                        policy.goal(),
+                        "repsMin",
+                        policy.repsMin(),
+                        "repsMax",
+                        policy.repsMax(),
+                        "deload",
+                        policy.deload(),
+                        "reasonCodes",
+                        policy.reasonCodes()));
         Map<String, Object> metrics = new LinkedHashMap<>();
         metrics.put("generatedBy", generatedBy);
         metrics.put("personalized", personalized);
-        metrics.put("intensity", intensity);
-        metrics.put("durationMinutes", duration);
+        metrics.put("intensity", policy.intensity());
+        metrics.put("durationMinutes", policy.durationMinutes());
+        metrics.put("adaptiveRuleVersion", policy.ruleVersion());
+        metrics.put("deload", policy.deload());
         insertRecommendation(
                 userId,
                 batch,
@@ -456,7 +775,7 @@ public class AiPlanService {
                         + " bài tập, khoảng "
                         + estimated
                         + " phút, cường độ "
-                        + intensity
+                        + policy.intensity()
                         + ".",
                 safety,
                 WORKOUT_ACTION,
@@ -516,7 +835,12 @@ public class AiPlanService {
         AiDtos.GenerateMeals input =
                 request == null ? new AiDtos.GenerateMeals(null, null, null, null) : request;
         LocalDate date = targetDate(userId, input.targetDate());
-        List<String> mealTypes = mealTypes(userId, date, input.mealTypes());
+        boolean personalized = consentEnabled(userId);
+        boolean adaptiveNutrition =
+                personalized && featureFlags.isNutritionAdaptationEnabledFor(userId);
+        telemetry.recordPersonalization(MEAL_PURPOSE, personalized);
+        List<String> mealTypes =
+                mealTypes(userId, date, input.mealTypes(), personalized, adaptiveNutrition);
         Integer maxPrep = input.maxPrepTimeMinutes();
         if (maxPrep != null && (maxPrep < 5 || maxPrep > 180)) {
             invalid("maxPrepTimeMinutes", "must be between 5 and 180");
@@ -529,13 +853,15 @@ public class AiPlanService {
         normalized.put("mealTypes", mealTypes);
         normalized.put("maxPrep", maxPrep);
         normalized.put("prompt", customPrompt);
+        normalized.put("personalized", personalized);
+        normalized.put("adaptiveNutrition", adaptiveNutrition);
         Batch batch =
                 beginBatch(userId, MEAL_PURPOSE, date, idempotencyKey, sha256(json(normalized)));
         if (!batch.created()) return mealReplay(userId, batch);
 
+        telemetry.recordRolloutDecision(
+                "NUTRITION_ADAPTATION", adaptiveNutrition, featureFlags.getRolloutPercentage());
         try {
-            boolean personalized = consentEnabled(userId);
-            Budget budget = budget(userId, date, mealTypes);
             List<String> categories = new ArrayList<>();
             for (String type : mealTypes) {
                 for (String category : MEAL_CATEGORIES.get(type)) {
@@ -556,6 +882,15 @@ public class AiPlanService {
                         "Không còn món phù hợp sau khi loại món dị ứng và món không thích");
             }
             if (personalized) persistSnapshot(userId, MEAL_PURPOSE, bundle);
+            NutritionPolicy nutritionPolicy =
+                    nutritionPolicy(
+                            userId,
+                            date,
+                            mealTypes,
+                            personalized,
+                            adaptiveNutrition,
+                            bundle.shadowContext());
+            Budget budget = budget(nutritionPolicy, mealTypes);
 
             AiPromptConfigurationService.ResolvedPrompt prompt =
                     promptConfiguration.resolve(
@@ -574,7 +909,14 @@ public class AiPlanService {
                         .append(MEAL_LABEL.get(type))
                         .append("): ~")
                         .append(budget.mealTargets().get(type))
-                        .append(" kcal");
+                        .append(" kcal; tối thiểu ~")
+                        .append(nutritionPolicy.proteinTargets().getOrDefault(type, BigDecimal.ZERO))
+                        .append(" g protein");
+            }
+            rendered.append("\nTrạng thái log: ").append(nutritionPolicy.logState()).append('.');
+            if ("LOG_PARTIAL".equals(nutritionPolicy.logState())) {
+                rendered.append(
+                        " Không diễn giải bữa chưa ghi là đã ăn 0 kcal và không suy luận adherence từ ngày thiếu log.");
             }
             if (maxPrep != null)
                 rendered.append("\nThời gian chuẩn bị tối đa: ").append(maxPrep).append(" phút.");
@@ -583,12 +925,34 @@ public class AiPlanService {
                         "\nNgười dùng có ghi chú sở thích ở tin nhắn cuối; chỉ dùng làm sở thích món ăn.");
             }
             startRequest(userId, MEAL_PURPOSE, batch.correlationId(), prompt.version());
+            Map<String, Object> providerContext =
+                    adaptiveNutrition && bundle.shadowContext() != null
+                            ? bundle.shadowContext()
+                            : bundle.context();
+            Map<String, Object> providerCandidates = new LinkedHashMap<>(bundle.candidates());
+            if (adaptiveNutrition) {
+                providerCandidates.put(
+                        "nutritionConstraints",
+                        Map.of(
+                                "mealTargetCalories",
+                                budget.mealTargets(),
+                                "minimumProteinG",
+                                nutritionPolicy.proteinTargets(),
+                                "logState",
+                                nutritionPolicy.logState(),
+                                "calorieTargetAdjustmentEligible",
+                                nutritionPolicy.calorieAdjustmentEligible(),
+                                "targetAdjustmentRequiresApply",
+                                true,
+                                "ruleVersion",
+                                nutritionPolicy.ruleVersion()));
+            }
 
             Map<String, Map<String, Object>> aiMeals = new LinkedHashMap<>();
             String rationale = null;
             String failure = null;
             String providerName = HEURISTIC;
-            String safety = "NORMAL";
+            String safety = personalized ? "NORMAL" : "CAUTION";
             try {
                 ProviderResponse response =
                         provider.generate(
@@ -597,8 +961,8 @@ public class AiPlanService {
                                         MEAL_PURPOSE,
                                         prompt.version(),
                                         rendered.toString(),
-                                        bundle.context(),
-                                        bundle.candidates(),
+                                        providerContext,
+                                        providerCandidates,
                                         customPrompt.isEmpty()
                                                 ? List.of()
                                                 : List.of(
@@ -617,10 +981,9 @@ public class AiPlanService {
                     }
                     rationale = optionalText(response.plan().get("rationale"), 1000);
                     providerName = providerName(response);
-                    safety =
-                            "CAUTION".equalsIgnoreCase(response.safetyLevel())
-                                    ? "CAUTION"
-                                    : "NORMAL";
+                    if ("CAUTION".equalsIgnoreCase(response.safetyLevel())) {
+                        safety = "CAUTION";
+                    }
                 }
                 if (failure == null && aiMeals.isEmpty()) failure = "AI_OUTPUT_INVALID";
             } catch (ApiException exception) {
@@ -630,11 +993,32 @@ public class AiPlanService {
             Map<Long, Map<String, Object>> foodsById = byId(foods);
             List<MealDraft> drafts = new ArrayList<>();
             Set<Long> used = new HashSet<>();
+            boolean usedHeuristic = false;
             for (String type : mealTypes) {
                 int target = budget.mealTargets().get(type);
+                BigDecimal proteinMinimum =
+                        nutritionPolicy.proteinTargets().getOrDefault(type, BigDecimal.ZERO);
                 MealDraft draft =
-                        validateMeal(type, aiMeals.get(type), foodsById, target, providerName);
-                if (draft == null) draft = heuristicMeal(type, foods, target, used, userId, date);
+                        validateMeal(
+                                type,
+                                aiMeals.get(type),
+                                foodsById,
+                                foods,
+                                target,
+                                proteinMinimum,
+                                providerName);
+                if (draft == null) {
+                    usedHeuristic = true;
+                    draft =
+                            heuristicMeal(
+                                    type,
+                                    foods,
+                                    target,
+                                    proteinMinimum,
+                                    used,
+                                    userId,
+                                    date);
+                }
                 if (draft != null) {
                     draft.items().forEach(item -> used.add(longValue(item.get("foodId"))));
                     drafts.add(draft);
@@ -644,6 +1028,12 @@ public class AiPlanService {
                 throw new ApiException(
                         ApiErrorCode.VALIDATION_ERROR, "Không đủ món phù hợp để lên thực đơn");
             }
+            if (adaptiveNutrition && drafts.size() != mealTypes.size()) {
+                throw new ApiException(
+                        ApiErrorCode.VALIDATION_ERROR,
+                        "Không đủ món để đáp ứng đồng thời ngân sách năng lượng và protein");
+            }
+            if (usedHeuristic) telemetry.recordFallback(MEAL_PURPOSE);
             String finalRationale =
                     rationale != null
                             ? rationale
@@ -660,8 +1050,16 @@ public class AiPlanService {
                                     finalSafety,
                                     personalized,
                                     finalRationale,
-                                    budget.remainingBefore());
+                                    budget.remainingBefore(),
+                                    nutritionPolicy);
                         }
+                        insertCalorieTargetRecommendation(
+                                userId,
+                                batch,
+                                date,
+                                finalSafety,
+                                nutritionPolicy,
+                                bundle.shadowContext());
                         completeBatch(batch.id(), "SUCCEEDED");
                     });
             finishRequest(batch.correlationId(), failure == null ? "SUCCEEDED" : "FAILED", failure);
@@ -677,7 +1075,9 @@ public class AiPlanService {
             String type,
             Map<String, Object> meal,
             Map<Long, Map<String, Object>> foodsById,
+            List<Map<String, Object>> foods,
             int target,
+            BigDecimal proteinMinimum,
             String generatedBy) {
         if (meal == null) return null;
         List<Map<String, Object>> items = new ArrayList<>();
@@ -696,6 +1096,12 @@ public class AiPlanService {
         if (items.isEmpty()) return null;
         // The dish name is built from the chosen foods: the model's own name may mention
         // foods it did not actually pick.
+        List<Map<String, Object>> constrained =
+                ensureProteinMinimum(items, foods, target, proteinMinimum);
+        if (proteinMinimum.signum() > 0
+                && sum(constrained, "protein").compareTo(proteinMinimum) < 0) {
+            return null;
+        }
         return new MealDraft(
                 type,
                 bounded(
@@ -708,7 +1114,7 @@ public class AiPlanService {
                         1000,
                         "Phù hợp mục tiêu " + MEAL_LABEL.get(type) + "."),
                 target,
-                scaleToTarget(items, target),
+                constrained,
                 generatedBy);
     }
 
@@ -716,6 +1122,7 @@ public class AiPlanService {
             String type,
             List<Map<String, Object>> foods,
             int target,
+            BigDecimal proteinMinimum,
             Set<Long> used,
             Long userId,
             LocalDate date) {
@@ -744,6 +1151,12 @@ public class AiPlanService {
             items.add(item(options.get(Math.min(variety, options.size() - 1)), BigDecimal.ONE));
         }
         if (items.isEmpty()) return null;
+        List<Map<String, Object>> constrained =
+                ensureProteinMinimum(items, foods, target, proteinMinimum);
+        if (proteinMinimum.signum() > 0
+                && sum(constrained, "protein").compareTo(proteinMinimum) < 0) {
+            return null;
+        }
         return new MealDraft(
                 type,
                 bounded(
@@ -757,7 +1170,7 @@ public class AiPlanService {
                         + target
                         + " kcal, ưu tiên món giàu đạm.",
                 target,
-                scaleToTarget(items, target),
+                constrained,
                 HEURISTIC);
     }
 
@@ -788,6 +1201,59 @@ public class AiPlanService {
         return scaled;
     }
 
+    private static List<Map<String, Object>> ensureProteinMinimum(
+            List<Map<String, Object>> items,
+            List<Map<String, Object>> foods,
+            int calorieTarget,
+            BigDecimal proteinMinimum) {
+        List<Map<String, Object>> result = scaleToTarget(items, calorieTarget);
+        if (proteinMinimum.signum() <= 0
+                || sum(result, "protein").compareTo(proteinMinimum) >= 0) {
+            return result;
+        }
+        Map<String, Object> bestFood =
+                foods.stream()
+                        .filter(food -> decimal(food.get("proteinG")).signum() > 0)
+                        .max((left, right) -> Double.compare(proteinDensity(left), proteinDensity(right)))
+                        .orElse(null);
+        if (bestFood == null) return result;
+        Long bestId = longValue(bestFood.get("id"));
+        int index = -1;
+        for (int current = 0; current < result.size(); current++) {
+            if (Objects.equals(longValue(result.get(current).get("foodId")), bestId)) {
+                index = current;
+                break;
+            }
+        }
+        if (index < 0) {
+            if (result.size() == 4) {
+                int weakest = 0;
+                for (int current = 1; current < result.size(); current++) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> currentFood =
+                            (Map<String, Object>) result.get(current).get("_food");
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> weakestFood =
+                            (Map<String, Object>) result.get(weakest).get("_food");
+                    if (proteinDensity(currentFood) < proteinDensity(weakestFood)) weakest = current;
+                }
+                result.remove(weakest);
+            }
+            result.add(item(bestFood, MIN_SERVING));
+            index = result.size() - 1;
+        }
+        for (int attempt = 0; attempt < 10; attempt++) {
+            result = scaleToTarget(result, calorieTarget);
+            if (sum(result, "protein").compareTo(proteinMinimum) >= 0) return result;
+            Map<String, Object> proteinItem = result.get(index);
+            BigDecimal next =
+                    decimal(proteinItem.get("servingMultiplier")).add(new BigDecimal("0.25"));
+            if (next.compareTo(MAX_SERVING) > 0) break;
+            result.set(index, item(bestFood, next));
+        }
+        return scaleToTarget(result, calorieTarget);
+    }
+
     private static Map<String, Object> item(Map<String, Object> food, BigDecimal multiplier) {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("foodId", longValue(food.get("id")));
@@ -810,7 +1276,8 @@ public class AiPlanService {
             String safety,
             boolean personalized,
             String rationale,
-            BigDecimal remainingBefore) {
+            BigDecimal remainingBefore,
+            NutritionPolicy policy) {
         List<Map<String, Object>> entries = new ArrayList<>();
         for (Map<String, Object> item : draft.items()) {
             Map<String, Object> entry = new LinkedHashMap<>(item);
@@ -829,6 +1296,12 @@ public class AiPlanService {
         metrics.put("mealTargetCalories", draft.targetCalories());
         metrics.put("remainingCaloriesBeforePlan", remainingBefore);
         metrics.put("planRationale", rationale);
+        metrics.put("nutritionRuleVersion", policy.ruleVersion());
+        metrics.put("nutritionLogState", policy.logState());
+        metrics.put("minimumProteinG", policy.proteinTargets().get(draft.mealType()));
+        metrics.put("calorieTargetAdjustmentEligible", policy.calorieAdjustmentEligible());
+        metrics.put("targetAdjustmentRequiresApply", true);
+        metrics.put("nutritionEvidence", policy.evidenceCodes());
         insertRecommendation(
                 userId,
                 batch,
@@ -847,8 +1320,113 @@ public class AiPlanService {
                 metrics);
     }
 
+    private void insertCalorieTargetRecommendation(
+            Long userId,
+            Batch batch,
+            LocalDate date,
+            String safety,
+            NutritionPolicy policy,
+            Map<String, Object> contextV2) {
+        if (!policy.calorieAdjustmentEligible()) return;
+        BigDecimal adherence = contextFeatureNumber(contextV2, "nutritionAdherence", "calorieAdherence28dPct");
+        if (adherence == null
+                || adherence.compareTo(new BigDecimal("80")) < 0
+                || adherence.compareTo(new BigDecimal("120")) > 0) {
+            return;
+        }
+        String direction = contextFeatureText(contextV2, "weightTrend", "trendDirection");
+        List<String> goals =
+                jdbc.queryForList(
+                        "select fitness_goal from health_profiles where user_id = ?",
+                        String.class,
+                        userId);
+        String goal = goals.isEmpty() ? "MAINTAIN_WEIGHT" : goals.getFirst();
+        int delta =
+                switch (goal) {
+                    case "LOSE_WEIGHT" -> "DOWN".equals(direction) ? 0 : -150;
+                    case "GAIN_WEIGHT", "GAIN_MUSCLE" -> "UP".equals(direction) ? 0 : 150;
+                    default ->
+                            switch (direction) {
+                                case "UP" -> -100;
+                                case "DOWN" -> 100;
+                                default -> 0;
+                            };
+                };
+        if (delta == 0) return;
+        BigDecimal current = policy.dailyCalories();
+        BigDecimal proposed =
+                current.add(BigDecimal.valueOf(delta))
+                        .max(new BigDecimal("1200"))
+                        .min(new BigDecimal("6000"));
+        if (proposed.compareTo(current) == 0) return;
+        BigDecimal protein = policy.dailyProtein().setScale(1, RoundingMode.HALF_UP);
+        BigDecimal fat =
+                proposed.multiply(new BigDecimal("0.25"))
+                        .divide(new BigDecimal("9"), 1, RoundingMode.HALF_UP);
+        BigDecimal carbs =
+                proposed.subtract(protein.multiply(new BigDecimal("4")))
+                        .subtract(fat.multiply(new BigDecimal("9")))
+                        .divide(new BigDecimal("4"), 1, RoundingMode.HALF_UP)
+                        .max(BigDecimal.ZERO);
+        Map<String, Object> preview = new LinkedHashMap<>();
+        preview.put("allowedAction", AiCoachService.NUTRITION_TARGET_ACTION);
+        preview.put("currentCaloriesKcal", current);
+        preview.put("proposedCaloriesKcal", proposed);
+        preview.put("proposedProteinG", protein);
+        preview.put("proposedCarbsG", carbs);
+        preview.put("proposedFatG", fat);
+        preview.put("requiresConfirmation", true);
+        preview.put("ruleVersion", policy.ruleVersion());
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("generatedBy", "policy");
+        metrics.put("personalized", true);
+        metrics.put("weightTrendDirection", direction);
+        metrics.put("calorieAdherence28dPct", adherence);
+        metrics.put("loggedDays28d", policy.loggedDays28());
+        metrics.put("weightLogs28d", policy.weightLogs28());
+        metrics.put("nutritionRuleVersion", policy.ruleVersion());
+        insertRecommendation(
+                userId,
+                batch,
+                date,
+                "NUTRITION",
+                "Đề xuất điều chỉnh mục tiêu năng lượng",
+                "Điều chỉnh từ " + current + " lên " + proposed + " kcal/ngày.",
+                "Dựa trên ít nhất 14 ngày nhật ký, xu hướng cân nặng và mức tuân thủ thực tế; chỉ thay đổi khi bạn bấm Áp dụng.",
+                safety,
+                AiCoachService.NUTRITION_TARGET_ACTION,
+                preview,
+                metrics);
+    }
+
+    private static BigDecimal contextFeatureNumber(
+            Map<String, Object> contextV2, String featureKey, String valueKey) {
+        Object value = contextFeatureValue(contextV2, featureKey, valueKey);
+        return value == null ? null : decimal(value);
+    }
+
+    private static String contextFeatureText(
+            Map<String, Object> contextV2, String featureKey, String valueKey) {
+        Object value = contextFeatureValue(contextV2, featureKey, valueKey);
+        return value == null ? "INSUFFICIENT" : String.valueOf(value);
+    }
+
+    private static Object contextFeatureValue(
+            Map<String, Object> contextV2, String featureKey, String valueKey) {
+        if (contextV2 == null || !(contextV2.get("features") instanceof Map<?, ?> features)) {
+            return null;
+        }
+        Object rawFeature = features.get(featureKey);
+        if (!(rawFeature instanceof Map<?, ?> feature)) return null;
+        Object rawValue = feature.get("value");
+        return rawValue instanceof Map<?, ?> value ? value.get(valueKey) : null;
+    }
+
     private AiDtos.MealPlan mealReplay(Long userId, Batch batch) {
-        List<StoredRecommendation> rows = storedRecommendations(userId, batch);
+        List<StoredRecommendation> rows =
+                storedRecommendations(userId, batch).stream()
+                        .filter(row -> row.preview().containsKey("mealType"))
+                        .toList();
         List<AiDtos.MealPlanMeal> meals = new ArrayList<>();
         Set<String> sources = new LinkedHashSet<>();
         int target = 0;
@@ -918,25 +1496,144 @@ public class AiPlanService {
                 rows.getFirst().expiresAt());
     }
 
-    private Budget budget(Long userId, LocalDate date, List<String> mealTypes) {
-        Map<String, Object> target = contextBuilder.nutritionTarget(userId);
-        BigDecimal daily =
+    private NutritionPolicy nutritionPolicy(
+            Long userId,
+            LocalDate date,
+            List<String> mealTypes,
+            boolean personalized,
+            boolean adaptive,
+            Map<String, Object> contextV2) {
+        Map<String, Object> target =
+                personalized ? contextBuilder.nutritionTarget(userId) : Map.of();
+        BigDecimal dailyCalories =
                 target.isEmpty() ? new BigDecimal("2000") : decimal(target.get("calories_kcal"));
-        BigDecimal remaining =
-                daily.subtract(contextBuilder.consumed(userId, date).get("calories"))
-                        .max(BigDecimal.ZERO);
+        BigDecimal dailyProtein =
+                target.isEmpty() ? BigDecimal.ZERO : decimal(target.get("protein_g"));
+        Map<String, BigDecimal> consumed =
+                personalized
+                        ? contextBuilder.consumed(userId, date)
+                        : Map.of(
+                                "calories",
+                                BigDecimal.ZERO,
+                                "protein",
+                                BigDecimal.ZERO,
+                                "carbs",
+                                BigDecimal.ZERO,
+                                "fat",
+                                BigDecimal.ZERO);
+        BigDecimal remainingCalories =
+                dailyCalories.subtract(consumed.get("calories")).max(BigDecimal.ZERO);
+        BigDecimal remainingProtein =
+                dailyProtein.subtract(consumed.get("protein")).max(BigDecimal.ZERO);
+        if (adaptive && remainingCalories.compareTo(new BigDecimal("50")) < 0) {
+            throw new ApiException(
+                    ApiErrorCode.VALIDATION_ERROR,
+                    "Bạn đã đạt gần đủ mục tiêu năng lượng hôm nay; chưa cần tạo thêm bữa ăn");
+        }
+        List<String> loggedMealTypes =
+                personalized
+                        ? jdbc.queryForList(
+                                "select distinct m.meal_type from meals m join meal_plans p on p.id = m.meal_plan_id join meal_entries e on e.meal_id = m.id where p.user_id = ? and p.plan_date = ? order by m.meal_type",
+                                String.class,
+                                userId,
+                                Date.valueOf(date))
+                        : List.of();
+        String logState =
+                loggedMealTypes.containsAll(MEAL_ORDER) ? "COMPLETE" : "LOG_PARTIAL";
+        int loggedDays28 =
+                personalized
+                        ? jdbc.queryForObject(
+                                "select count(distinct p.plan_date) from meal_plans p join meals m on m.meal_plan_id = p.id join meal_entries e on e.meal_id = m.id where p.user_id = ? and p.plan_date between ? and ?",
+                                Integer.class,
+                                userId,
+                                Date.valueOf(date.minusDays(27)),
+                                Date.valueOf(date))
+                        : 0;
+        int weightLogs28 =
+                personalized
+                        ? jdbc.queryForObject(
+                                "select count(distinct logged_date) from weight_logs where user_id = ? and logged_date between ? and ?",
+                                Integer.class,
+                                userId,
+                                Date.valueOf(date.minusDays(27)),
+                                Date.valueOf(date))
+                        : 0;
+        boolean adjustmentEligible = adaptive && loggedDays28 >= 14 && weightLogs28 >= 5;
+        List<String> evidence = new ArrayList<>();
+        if ("LOG_PARTIAL".equals(logState)) evidence.add("LOG_PARTIAL");
+        if (loggedDays28 < 14) evidence.add("NUTRITION_HISTORY_INSUFFICIENT");
+        if (weightLogs28 < 5) evidence.add("WEIGHT_HISTORY_INSUFFICIENT");
+        evidence.addAll(nutritionEvidence(contextV2));
+
+        Map<String, BigDecimal> proteinTargets = new LinkedHashMap<>();
+        double shareSum = mealTypes.stream().mapToDouble(MEAL_SHARE::get).sum();
+        for (String type : mealTypes) {
+            BigDecimal value =
+                    adaptive
+                            ? remainingProtein
+                                    .multiply(BigDecimal.valueOf(MEAL_SHARE.get(type) / shareSum))
+                                    .setScale(1, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO;
+            proteinTargets.put(type, value);
+        }
+        return new NutritionPolicy(
+                dailyCalories,
+                dailyProtein,
+                consumed.get("calories"),
+                consumed.get("protein"),
+                remainingCalories,
+                remainingProtein,
+                proteinTargets,
+                logState,
+                List.copyOf(loggedMealTypes),
+                loggedDays28,
+                weightLogs28,
+                adjustmentEligible,
+                List.copyOf(new LinkedHashSet<>(evidence)),
+                adaptive ? "adaptive-nutrition-v2" : "meal-plan-v1");
+    }
+
+    private static List<String> nutritionEvidence(Map<String, Object> contextV2) {
+        if (contextV2 == null) return List.of();
+        Object rawFeatures = contextV2.get("features");
+        if (!(rawFeatures instanceof Map<?, ?> features)) return List.of();
+        Object rawFeature = features.get("nutritionAdherence");
+        if (!(rawFeature instanceof Map<?, ?> feature)) return List.of();
+        Object rawEvidence = feature.get("evidence");
+        if (!(rawEvidence instanceof List<?> values)) return List.of();
+        List<String> result = new ArrayList<>();
+        for (Object value : values) {
+            if (value instanceof Map<?, ?> item && item.get("code") != null) {
+                result.add(String.valueOf(item.get("code")));
+            }
+        }
+        return result;
+    }
+
+    private Budget budget(NutritionPolicy policy, List<String> mealTypes) {
+        BigDecimal daily = policy.dailyCalories();
+        BigDecimal remaining = policy.remainingCalories();
         double shareSum = mealTypes.stream().mapToDouble(MEAL_SHARE::get).sum();
         Map<String, Integer> targets = new LinkedHashMap<>();
         for (String type : mealTypes) {
             double share = MEAL_SHARE.get(type);
             double byShare = daily.doubleValue() * share;
             double byRemaining = remaining.doubleValue() * share / shareSum;
-            targets.put(type, (int) Math.max(150, Math.round(Math.min(byShare, byRemaining))));
+            int target =
+                    "adaptive-nutrition-v2".equals(policy.ruleVersion())
+                            ? (int) Math.max(1, Math.round(byRemaining))
+                            : (int) Math.max(150, Math.round(Math.min(byShare, byRemaining)));
+            targets.put(type, target);
         }
         return new Budget(targets, remaining);
     }
 
-    private List<String> mealTypes(Long userId, LocalDate date, List<String> requested) {
+    private List<String> mealTypes(
+            Long userId,
+            LocalDate date,
+            List<String> requested,
+            boolean personalized,
+            boolean adaptive) {
         if (requested != null && !requested.isEmpty()) {
             Set<String> types = new HashSet<>();
             for (String raw : requested) {
@@ -947,6 +1644,7 @@ public class AiPlanService {
             }
             return MEAL_ORDER.stream().filter(types::contains).toList();
         }
+        if (!personalized) return MEAL_ORDER;
         List<String> logged =
                 jdbc.queryForList(
                         "select distinct m.meal_type from meals m join meal_plans p on p.id = m.meal_plan_id "
@@ -956,6 +1654,11 @@ public class AiPlanService {
                         Date.valueOf(date));
         List<String> remaining =
                 MEAL_ORDER.stream().filter(type -> !logged.contains(type)).toList();
+        if (adaptive && remaining.isEmpty()) {
+            throw new ApiException(
+                    ApiErrorCode.VALIDATION_ERROR,
+                    "Bạn đã ghi đủ các bữa hôm nay; hãy chỉnh trực tiếp nhật ký nếu cần thay đổi");
+        }
         return remaining.isEmpty() ? MEAL_ORDER : remaining;
     }
 
@@ -995,14 +1698,14 @@ public class AiPlanService {
                                             Date.valueOf(date),
                                             purpose);
                             int generationNo = (count == null ? 0 : count) + 1;
-                            if (generationNo > PLAN_GENERATIONS_PER_DAY) {
+                            if (generationNo > planGenerationsPerDay) {
                                 throw new ApiException(
                                         ApiErrorCode.DAILY_GENERATION_LIMIT_REACHED,
                                         "Đã đạt giới hạn "
-                                                + PLAN_GENERATIONS_PER_DAY
+                                                + planGenerationsPerDay
                                                 + " lần tạo kế hoạch cho ngày này");
                             }
-                            String correlationId = UUID.randomUUID().toString();
+                            String correlationId = CorrelationId.currentOrCreate();
                             Long id =
                                     jdbc.queryForObject(
                                             "insert into ai_generation_batches (user_id, purpose, target_date, generation_no, "
@@ -1106,6 +1809,15 @@ public class AiPlanService {
                 purpose,
                 json(bundle.context()),
                 Timestamp.from(bundle.expiresAt().toInstant()));
+        if (bundle.shadowContext() != null) {
+            jdbc.update(
+                    "insert into ai_context_snapshots (user_id, purpose, context_version, snapshot, expires_at) "
+                            + "values (?, ?, 'context-v2', ?::jsonb, ?)",
+                    userId,
+                    purpose,
+                    json(bundle.shadowContext()),
+                    Timestamp.from(bundle.expiresAt().toInstant()));
+        }
     }
 
     private void startRequest(
@@ -1225,7 +1937,9 @@ public class AiPlanService {
             int sets = intValue(exercise.get("targetSets"), 3);
             seconds += sets * (40 + intValue(exercise.get("restSeconds"), 90));
         }
-        return Math.round(seconds / 60f) + 5;
+        // Include a shared warm-up/cool-down allowance and exercise setup/transitions. Without
+        // these, short deload plans systematically under-report the time a user actually needs.
+        return Math.round(seconds / 60f) + 10 + exercises.size();
     }
 
     private static Map<Long, Map<String, Object>> byId(List<Map<String, Object>> candidates) {
@@ -1368,6 +2082,34 @@ public class AiPlanService {
     private record WorkoutDraft(
             String title, String rationale, List<Map<String, Object>> exercises) {}
 
+    private record WorkoutPolicy(
+            int durationMinutes,
+            String intensity,
+            int maxSetsPerExercise,
+            int totalSetLimit,
+            String experience,
+            String goal,
+            int repsMin,
+            int repsMax,
+            boolean deload,
+            List<String> reasonCodes,
+            String ruleVersion) {
+        private static WorkoutPolicy legacy(int duration, String intensity) {
+            return new WorkoutPolicy(
+                    duration,
+                    intensity,
+                    6,
+                    60,
+                    "LEGACY",
+                    "LEGACY",
+                    1,
+                    30,
+                    false,
+                    List.of(),
+                    "workout-plan-v1");
+        }
+    }
+
     private record MealDraft(
             String mealType,
             String dishName,
@@ -1375,6 +2117,22 @@ public class AiPlanService {
             int targetCalories,
             List<Map<String, Object>> items,
             String generatedBy) {}
+
+    private record NutritionPolicy(
+            BigDecimal dailyCalories,
+            BigDecimal dailyProtein,
+            BigDecimal consumedCalories,
+            BigDecimal consumedProtein,
+            BigDecimal remainingCalories,
+            BigDecimal remainingProtein,
+            Map<String, BigDecimal> proteinTargets,
+            String logState,
+            List<String> loggedMealTypes,
+            int loggedDays28,
+            int weightLogs28,
+            boolean calorieAdjustmentEligible,
+            List<String> evidenceCodes,
+            String ruleVersion) {}
 
     private record Budget(Map<String, Integer> mealTargets, BigDecimal remainingBefore) {}
 
